@@ -872,3 +872,41 @@ pub fn anthropic_events(text: &str) -> Vec<(String, serde_json::Value)> {
         })
         .collect()
 }
+
+/// The events of a function call at `output_index`.
+pub fn sse_call(
+    output_index: u32,
+    name: &str,
+    call_id: &str,
+    args: &serde_json::Value,
+) -> Vec<(&'static str, serde_json::Value)> {
+    let args = args.to_string();
+    let item = |arguments: &str| {
+        serde_json::json!({
+            "type": "function_call", "id": format!("fc_{output_index}"),
+            "call_id": call_id, "name": name, "arguments": arguments,
+        })
+    };
+    vec![
+        (
+            "response.output_item.added",
+            serde_json::json!({"output_index": output_index, "item": item("")}),
+        ),
+        (
+            "response.function_call_arguments.delta",
+            serde_json::json!({
+                "item_id": format!("fc_{output_index}"), "output_index": output_index, "delta": args,
+            }),
+        ),
+        (
+            "response.function_call_arguments.done",
+            serde_json::json!({
+                "item_id": format!("fc_{output_index}"), "output_index": output_index, "arguments": args,
+            }),
+        ),
+        (
+            "response.output_item.done",
+            serde_json::json!({"output_index": output_index, "item": item(&args)}),
+        ),
+    ]
+}

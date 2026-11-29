@@ -154,7 +154,8 @@ last run done    ─▶ message_delta (the turn's usage), message_stop
 * An upstream that ignores `stream: true` and answers with JSON is still
   served: the whole response is sent when it arrives, as a buffered client's
   would be.
-* A buffered client (`stream: false`) is unchanged: every run is fetched whole.
+* A buffered client (`stream: false`) is unchanged: every run is fetched whole,
+  and a reply streamed anyway is collected first.
 
 ## Failure handling
 

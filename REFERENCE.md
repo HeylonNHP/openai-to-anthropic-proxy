@@ -319,6 +319,11 @@ fails the test run.
 
 The stream translator keeps track of open text and tool-use blocks, emits the right Anthropic content-block events as OpenAI deltas arrive, then closes the message when the upstream finishes.
 
+The client gets the shape it asked for even when the upstream did the other
+thing: a JSON reply to a streamed
+request is sent as one complete event stream, and an SSE reply to a buffered
+request is collected into one JSON message.
+
 A quiet upstream would leave the client with nothing to hear, so a `ping`
 event goes out every 10 seconds of silence — the same event Anthropic's own
 API sends, and the same cadence the server-tool path uses. Claude Code counts

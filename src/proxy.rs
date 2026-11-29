@@ -14,7 +14,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use bytes::Bytes;
@@ -835,17 +835,46 @@ pub(crate) async fn send_upstream_once<B: serde::Serialize + Sync + ?Sized>(
     state.gate.send(upstream_req).await.map_err(AppError::from)
 }
 
+/// Whether the upstream says its reply is a stream: `None` when its
+/// `Content-Type` is neither SSE nor JSON, and the request is trusted.
+fn declares_stream(resp: &GatedResponse) -> Option<bool> {
+    let value = resp.headers().get(header::CONTENT_TYPE)?.to_str().ok()?;
+    let value = value.to_ascii_lowercase();
+    if value.contains("text/event-stream") {
+        Some(true)
+    } else {
+        value.contains("application/json").then_some(false)
+    }
+}
+
+/// Whether a body that has been read is a stream. The body decides, since
+/// upstreams mislabel it both ways; `declared` settles one that shows neither.
+fn is_stream_body(body: &[u8], declared: Option<bool>) -> bool {
+    let body = body.trim_ascii_start();
+    if body.starts_with(b"{") {
+        return false;
+    }
+    // `:` opens an SSE comment, which some gateways send first.
+    let opens_sse = [&b"event:"[..], b"data:", b"id:", b":"]
+        .iter()
+        .any(|start| body.starts_with(start));
+    opens_sse || declared == Some(true)
+}
+
 /// Read and parse a non-streaming upstream body. Extracted so the
 /// hidden validation-retry loop can re-read a fresh response.
 pub(crate) async fn parse_upstream_body(
     resp: GatedResponse,
 ) -> Result<responses::ResponsesResponse, AppError> {
-    let bytes = resp.bytes().await?;
+    parse_body(&resp.bytes().await?)
+}
+
+fn parse_body(bytes: &[u8]) -> Result<responses::ResponsesResponse, AppError> {
     tracing::debug!(
-        raw_body = %String::from_utf8_lossy(&bytes),
+        raw_body = %String::from_utf8_lossy(bytes),
         "raw upstream response (non-streaming)"
     );
-    serde_json::from_slice(&bytes).map_err(|e| {
+    serde_json::from_slice(bytes).map_err(|e| {
         AppError::upstream(
             StatusCode::BAD_GATEWAY,
             format!("upstream returned non-JSON body: {e}"),
@@ -889,9 +918,10 @@ pub(crate) struct Attempt {
     baseline_input_len: usize,
 }
 
-/// The successful upstream response, split on `outbound.stream`.
-/// `Streaming` owns the RAW upstream response so the caller can still
-/// consume `.bytes_stream()`; `Buffered` carries the parsed JSON body.
+/// The successful upstream response. `Streaming` is a stream that was asked
+/// for and arrived: it owns the RAW upstream response so the caller can still
+/// consume `.bytes_stream()`. `Buffered` is a whole reply: one asked for, or
+/// one the upstream sent although a stream was asked for.
 pub(crate) enum Outcome {
     Streaming(GatedResponse),
     Buffered(responses::ResponsesResponse),
@@ -1039,6 +1069,28 @@ impl Attempt {
             Limit::Total(self.state.config.request_timeout)
         };
         send_upstream_once(&self.state, url, &self.headers, &self.outbound, limit).await
+    }
+
+    /// The whole reply in `resp`. An upstream that streams one anyway has
+    /// its events collected into the response they describe.
+    async fn read_whole(
+        &self,
+        resp: GatedResponse,
+    ) -> Result<responses::ResponsesResponse, AppError> {
+        let declared = declares_stream(&resp);
+        // Read to the end first, so a broken or overdue body fails as it
+        // would for any other buffered reply.
+        let bytes = resp.bytes().await?;
+        if !is_stream_body(&bytes, declared) {
+            return parse_body(&bytes);
+        }
+        tracing::warn!("the upstream streamed a reply that is being read whole");
+        crate::tools::server_loop::live::collect(
+            bytes,
+            self.outbound.model.clone(),
+            self.registry.clone(),
+        )
+        .await
     }
 
     /// Send repeatedly until the upstream answers with a success status.
@@ -1248,10 +1300,13 @@ impl Attempt {
         debug_assert!(status.is_success(), "loop above only breaks on success");
 
         if self.outbound.stream {
-            return Ok(Outcome::Streaming(upstream_resp));
+            if declares_stream(&upstream_resp) != Some(false) {
+                return Ok(Outcome::Streaming(upstream_resp));
+            }
+            tracing::warn!("the upstream answered a streamed request with a whole reply");
         }
 
-        let mut upstream_resp_body = parse_upstream_body(upstream_resp).await?;
+        let mut upstream_resp_body = self.read_whole(upstream_resp).await?;
 
         // A `200` whose body says `status: "failed"` is a failure, not a
         // message. Anthropic would have answered with an error status that its
@@ -1302,7 +1357,7 @@ impl Attempt {
                 // (already-successful) response body for error mapping.
                 break;
             }
-            let retried = parse_upstream_body(resp).await?;
+            let retried = self.read_whole(resp).await?;
             if retried.status == "failed" {
                 // Same rule as an HTTP error on the retry: keep the original
                 // (already-successful) response body.
@@ -1397,7 +1452,9 @@ impl Attempt {
             Ok(Some(Ok((attempt, Outcome::Streaming(resp))))) => {
                 render_streaming(attempt, resp, false)
             }
-            Ok(Some(Ok((attempt, Outcome::Buffered(body))))) => render_json(&attempt, body),
+            Ok(Some(Ok((attempt, Outcome::Buffered(body))))) => {
+                render_whole_as_stream(&attempt, &body)
+            }
             Ok(Some(Err(err))) => Err(err),
             Ok(None) => Err(AppError::Internal(
                 "the upstream task ended without a result".to_owned(),
@@ -1427,17 +1484,15 @@ fn render_streaming(
     upstream_resp: GatedResponse,
     placeholder_sent: bool,
 ) -> Result<Response, AppError> {
-    let content_type = upstream_resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .cloned()
-        .unwrap_or_else(|| HeaderValue::from_static("text/event-stream"));
     let translator_stream = build_translator(attempt, upstream_resp, placeholder_sent);
+    sse_response(Body::from_stream(translator_stream))
+}
 
-    let body = Body::from_stream(translator_stream);
+/// A `200` carrying `body` as the client's event stream.
+fn sse_response(body: Body) -> Result<Response, AppError> {
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
         .body(body)
         .map_err(|e| AppError::Internal(format!("build streaming response: {e}")))
@@ -1505,16 +1560,10 @@ fn splice_source(
                         .map(|chunk| chunk.unwrap_or_default()),
                 ) as Pin<Box<dyn Stream<Item = Bytes> + Send>>
             }
-            Some(Ok((_, Outcome::Buffered(body)))) => {
-                // `execute` answers `Buffered` only when `outbound.stream`
-                // is off, and `run_streaming` only runs when it is on.
-                tracing::warn!(
-                    model = %body.model,
-                    "the upstream answered a streaming request with a whole body"
-                );
-                error_frame_stream(&AppError::Internal(
-                    "upstream answered a streaming request with a whole body".to_owned(),
-                ))
+            Some(Ok((attempt, Outcome::Buffered(body)))) => {
+                // The placeholder was this message's `message_start`.
+                let events = whole_reply_events(&attempt, &body).split_off(1);
+                Box::pin(futures_util::stream::iter([encode_sse_events(&events)]))
             }
             Some(Err(err)) => error_frame_stream(&err),
             None => error_frame_stream(&AppError::Internal(
@@ -1543,12 +1592,39 @@ fn render_json(
     attempt: &Attempt,
     upstream_resp_body: responses::ResponsesResponse,
 ) -> Result<Response, AppError> {
-    let mut anth = translate::responses_to_anthropic(&upstream_resp_body, &attempt.registry);
+    Ok(Json(whole_message(attempt, &upstream_resp_body)).into_response())
+}
+
+/// A whole upstream reply for a client that asked for a stream: the same
+/// message as `render_json`'s, sent as its events.
+fn render_whole_as_stream(
+    attempt: &Attempt,
+    upstream_resp_body: &responses::ResponsesResponse,
+) -> Result<Response, AppError> {
+    let events = whole_reply_events(attempt, upstream_resp_body);
+    sse_response(Body::from(encode_sse_events(&events)))
+}
+
+/// The events of a whole reply, `message_start` first.
+fn whole_reply_events(
+    attempt: &Attempt,
+    upstream_resp_body: &responses::ResponsesResponse,
+) -> Vec<StreamEvent> {
+    crate::tools::advisor::sse::message_to_events(whole_message(attempt, upstream_resp_body))
+}
+
+/// The Anthropic message for a whole upstream reply. Records its stats, so it
+/// is built once per reply.
+fn whole_message(
+    attempt: &Attempt,
+    upstream_resp_body: &responses::ResponsesResponse,
+) -> crate::anthropic::Message {
+    let mut anth = translate::responses_to_anthropic(upstream_resp_body, &attempt.registry);
     if attempt.req.max_tokens == 0 {
         into_prewarm_reply(&mut anth);
     }
-    record_json_stats(attempt, &upstream_resp_body);
-    Ok(Json(anth).into_response())
+    record_json_stats(attempt, upstream_resp_body);
+    anth
 }
 
 /// Turn a normal reply into Anthropic's answer to `max_tokens: 0`: no content,

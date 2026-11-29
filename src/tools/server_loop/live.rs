@@ -31,9 +31,10 @@
 //! `content_block_stop` breaks a client. What was already streamed stays.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::fmt::Display;
 
-use eventsource_stream::Event as SseEvent;
+use eventsource_stream::{Event as SseEvent, Eventsource};
 use futures_util::{Stream, StreamExt};
 
 use crate::error::AppError;
@@ -97,6 +98,30 @@ where
         }
         (resp, signals)
     })
+}
+
+/// Collect a complete SSE body into the response its events describe, for a
+/// reply that was asked for whole. Nothing is sent to the client.
+///
+/// # Errors
+///
+/// As [`consume`]: the stream reports a failure or has no terminal event.
+pub(crate) async fn collect(
+    body: bytes::Bytes,
+    model: String,
+    registry: ToolSchemaRegistry,
+) -> Result<ResponsesResponse, AppError> {
+    let events = futures_util::stream::iter([Ok::<_, Infallible>(body)]).eventsource();
+    let ctx = RunContext {
+        // Only names the discarded client events.
+        msg_id: String::new(),
+        model,
+        registry,
+        hidden: &[],
+    };
+    consume(events, &mut Emitter::new(None), ctx)
+        .await
+        .map(|(resp, _)| resp)
 }
 
 /// The event loop of [`consume`]: the terminal response, or why there is none.

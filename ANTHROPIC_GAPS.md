@@ -761,33 +761,24 @@ written. Nothing was run against a live upstream.
     `request_timeout_secs` of silence.
   - Severity: medium.
 
-- [ ] **I3. The plain path never checks that the upstream actually streamed**
-  - Where: `src/proxy.rs:1215-1224` (`execute` picks the streaming path
-    purely from `outbound.stream`, before any body/content-type check);
-    `src/proxy.rs:1396-1414` (`render_streaming` clones the upstream's
-    `Content-Type`, defaulting to `text/event-stream` only when the header
-    is *absent*); `parse_upstream_body` then assumes JSON.
-  - Problem: two upstream mismatches are unhandled on the ordinary
-    (non-server-tool) path: (a) `stream: true` answered with
-    `200 application/json` — the client gets an SSE-typed response whose
-    body is a JSON document the event parser never turns into events
-    (in-stream `error`, "stream ended before a terminal response event"),
-    with the wrong `Content-Type` on the wire; (b) buffered client +
-    streaming upstream — the SSE text hits `serde_json::from_slice` and
-    becomes a 502 "upstream returned non-JSON body". The server-tool loop
-    already handles both directions (`src/tools/server_loop/run.rs:534-546`
-    JSON sniffing, `:320-325` `UnexpectedStreaming`), and its README
-    documents that an upstream ignoring `stream: true` is still served — so
-    the upstream behaviour is known-real.
-  - Client impact: a failed turn on the weak in-stream error lane (B8's
-    note) instead of the reply the proxy held in hand. Claude Code branches
-    on the response `Content-Type` (JS evidence: usage metering checks the
-    header for `text/event-stream` to choose SSE vs JSON reading; a relay
-    path cancels a 200 whose type lacks it — `relay_not_sse`). Which
-    configured upstreams ignore `stream` is *unverified*.
-  - Fix: always emit `text/event-stream` from `render_streaming`, and sniff
-    content-type/shape in `execute` before choosing the path, routing each
-    body through the matching renderer — as `run_streamed` already does.
+- [x] **I3. The plain path never checks that the upstream actually streamed**
+  - Where: `src/proxy.rs` (`declares_stream`, `Attempt::execute`,
+    `Attempt::read_whole`), `src/tools/server_loop/live.rs` (`collect`).
+  - Problem: a JSON reply to a streamed request ended in an in-stream error,
+    and an SSE reply to a buffered request in a 502 "non-JSON body".
+  - Fix: `execute` reads the reply's `Content-Type` (and the body, once
+    read whole). The client gets the
+    shape it asked for; a `status: failed` JSON reply to a streamed request
+    is now an HTTP error.
+  - Not covered: on a streamed request only the header is read. A stream
+    labelled `application/json` is read whole, so the client gets it all at
+    once; JSON labelled `text/event-stream` still ends in an in-stream error,
+    as before; a missing or other `Content-Type` is trusted to be a stream. A
+    reply read whole is judged by its body. The advisor's and web search
+    compaction's own calls still expect JSON. A collected SSE reply takes no
+    stop signal from events its terminal `output` omits. The
+    `UnexpectedStreaming` / `Fallback` arms of the server-tool loop can no
+    longer be reached and are still there.
   - Severity: medium.
 
 - [ ] **I4. Silence between the committed HTTP 200 and the first SSE event**
@@ -1125,6 +1116,5 @@ first byte.
 
 Section I came from the 2026-11-28 pass (decompiled client + source
 re-read). Its medium entries are B-class response-correctness work and
-deserve the next look alongside A7 and B6: I3
-(an upstream that does not actually stream) and I4 (post-200 first-event
+deserve the next look alongside A7 and B6: I4 (post-200 first-event
 silence). I6–I9 are catalogue-and-warn work in the D2/D4/D5 vein.

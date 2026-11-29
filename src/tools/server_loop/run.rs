@@ -346,9 +346,8 @@ pub(crate) async fn drive(
         let outcome = attempt.execute(&url).await;
         attempt.outbound.stream = false;
         // `live_run`: the run's content is already with the client. Without
-        // a sink an upstream that streams although the request was buffered
-        // can only be handed on as a stream when nothing has been done yet;
-        // later, it is treated like any other failed re-run.
+        // a sink `execute` returns a whole reply even from an upstream that
+        // streams one, so the two other `Streaming` arms are only a guard.
         let outcome = match outcome {
             Ok(Outcome::Streaming(raw)) if out.is_live() => {
                 // The upstream answered: the stream can start now, and a
@@ -356,7 +355,9 @@ pub(crate) async fn drive(
                 out.start(|| {
                     crate::tools::server_loop::stream::placeholder_message(&attempt.req.model)
                 });
-                run_streamed(attempt, raw, &mut out, &names).await
+                run_streamed(attempt, raw, &mut out, &names)
+                    .await
+                    .map(|(resp, wire)| (resp, true, wire))
             }
             Ok(Outcome::Streaming(raw)) if last_good.is_none() => {
                 tracing::warn!(
@@ -566,9 +567,9 @@ fn complete(
 
 /// One executor run for a streaming client: read the upstream's SSE stream,
 /// sending the client its events as they arrive, and return the whole run as
-/// a [`ResponsesResponse`] for the loop to inspect. The flag says whether the
-/// run's content has been streamed to the client (it has not when the
-/// upstream ignored `stream: true` and answered with JSON).
+/// a [`ResponsesResponse`] for the loop to inspect. (An upstream that ignores
+/// `stream: true` and answers with JSON never gets here: `execute` returns
+/// that reply whole.)
 ///
 /// The signals are what the run's events showed, which the response may not.
 async fn run_streamed(
@@ -576,20 +577,7 @@ async fn run_streamed(
     raw: crate::upstream_gate::GatedResponse,
     out: &mut Emitter<'_>,
     names: &[&'static str],
-) -> Result<(ResponsesResponse, bool, StopSignals), AppError> {
-    let is_json = raw
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.contains("application/json"));
-    if is_json {
-        let body = crate::proxy::parse_upstream_body(raw).await?;
-        // The same rule as `Attempt::execute`: a failed reply is an error.
-        if let Some(err) = AppError::from_failed_response(&body) {
-            return Err(err);
-        }
-        return Ok((body, false, StopSignals::default()));
-    }
+) -> Result<(ResponsesResponse, StopSignals), AppError> {
     let msg_id = crate::tools::server_loop::stream::placeholder_message(&attempt.req.model).id;
     let events = eventsource_stream::Eventsource::eventsource(raw.bytes_stream());
     crate::tools::server_loop::live::consume(
@@ -603,7 +591,6 @@ async fn run_streamed(
         },
     )
     .await
-    .map(|(resp, wire)| (resp, true, wire))
 }
 
 /// Add one executor run's usage to the turn's running total.
