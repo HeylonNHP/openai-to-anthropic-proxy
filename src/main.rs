@@ -169,9 +169,7 @@ async fn main() -> Result<()> {
 }
 
 fn build_upstream_client(config: &Config) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(config.request_timeout)
-        .build()
+    openai_to_anthropic_proxy::proxy::upstream_client(config.request_timeout)
         .context("build reqwest client")
 }
 

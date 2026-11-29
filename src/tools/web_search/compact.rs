@@ -11,7 +11,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use crate::config::WebSearchConfig;
-use crate::proxy::{AppState, parse_upstream_body, send_upstream_once};
+use crate::proxy::{AppState, Limit, parse_upstream_body, send_upstream_once};
 use crate::responses::{
     Input, InputContentPart, InputItem, OutputContentPart, OutputItem, ResponsesRequest,
     ResponsesResponse,
@@ -257,7 +257,7 @@ impl Compactor for UpstreamCompactor {
             &self.url,
             &self.headers,
             &outbound,
-            Some(timeout),
+            Limit::Total(timeout),
         )
         .await
         .map_err(|e| e.to_string())?;

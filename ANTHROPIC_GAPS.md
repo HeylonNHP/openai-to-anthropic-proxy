@@ -215,8 +215,8 @@ so the proxy can only approximate it.
 
 - [x] **B8. The upstream gate's queue wait and 429 backoff sit outside every timeout**
   - Where: `src/upstream_gate.rs:80` (`acquire().await`), `:109`
-    (`tokio::time::sleep(wait)`), `:88` (`request.send()`); the client-level
-    timeout is at `src/main.rs:173`
+    (`tokio::time::sleep(wait)`), `:88` (`request.send()`); the client's
+    timeout is set in `proxy::upstream_client`
   - Problem: both the semaphore wait and the exponential backoff sleep run
     BEFORE `request.send()` is invoked, so neither the client-level
     `request_timeout` nor any per-request `.timeout()` covers them. Queue
@@ -748,32 +748,17 @@ written. Nothing was run against a live upstream.
     its reason is lost.
   - Severity: medium.
 
-- [ ] **I2. The client-level `request_timeout` bounds the whole streamed body**
-  - Where: `src/main.rs:171-176` (`ClientBuilder::timeout(config.request_timeout)`
-    on the shared client); message sends pass `timeout: None`, so the client
-    total applies; failure surfaces as an upstream error around
-    `src/proxy.rs:1975-1980`.
-  - Problem: reqwest's client-level timeout runs from when the request
-    starts connecting until the response body has finished — so connect +
-    first byte + the **entire SSE body** must complete inside
-    `request_timeout_secs` (default 600 s) or reqwest aborts the read. A
-    healthy streamed turn generating for >10 minutes dies mid-stream with
-    `upstream SSE error: … timeout` → in-stream `api_error`, minutes of
-    tokens spent, no HTTP status for Claude Code to back off on. No
-    `read_timeout` (per-read stall) is configured, so bytes flowing at 10 Hz
-    do not hold the deadline off. Queue/backoff sit outside every timeout by
-    design (B8), and the early-start/ping machinery exists to keep long
-    waits alive — this is the mid-stream mirror of B8's pre-first-byte
-    problem.
-  - Client impact: Claude Code's watchdogs are idle/byte-based (B5: pings
-    every 10 s hold them off indefinitely), so the client would happily
-    wait — the proxy is what kills the turn; the CLI's reaction to the
-    in-stream `api_error` is *unverified*, at best a full re-send.
-  - Fix: stop using the total deadline as a body bound for streams — a
-    per-read `read_timeout` (stall detection) instead, or override
-    `.timeout()` on streaming sends; keep a total cap only for buffered
-    sends. Operator workaround today: raise `request_timeout_secs` (which
-    also lengthens buffered 504s).
+- [x] **I2. The client-level `request_timeout` bounds the whole streamed body**
+  - Where: `src/proxy.rs` (`upstream_client`, `Limit`).
+  - Problem: reqwest's client-level total timeout covered the entire SSE
+    body, so a healthy streamed turn longer than `request_timeout_secs`
+    (default 600 s) died mid-stream with an in-stream `api_error`.
+  - Fix: the client now has only a `read_timeout` (silence before the reply
+    and between its parts). Every buffered call sets its own total limit.
+  - Not covered: an upstream that keeps sending bytes and never finishes is
+    not given up on while the client stays connected. An upstream that sends
+    nothing at all while it reasons is still cut off after
+    `request_timeout_secs` of silence.
   - Severity: medium.
 
 - [ ] **I3. The plain path never checks that the upstream actually streamed**
@@ -1140,6 +1125,6 @@ first byte.
 
 Section I came from the 2026-11-28 pass (decompiled client + source
 re-read). Its medium entries are B-class response-correctness work and
-deserve the next look alongside A7 and B6: I2 (the stream body bound), I3
+deserve the next look alongside A7 and B6: I3
 (an upstream that does not actually stream) and I4 (post-200 first-event
 silence). I6–I9 are catalogue-and-warn work in the D2/D4/D5 vein.

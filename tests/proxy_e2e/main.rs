@@ -29,6 +29,7 @@ mod retry_pipeline;
 mod server_tool_options;
 mod server_tools;
 mod server_tools_streamed;
+mod timeouts;
 mod tool_repair;
 mod translate;
 mod upstream_gate;

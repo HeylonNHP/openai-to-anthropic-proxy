@@ -71,8 +71,8 @@ fn should_warn_gates_tracing_and_tui_warnings_to_once_per_turn() {
 #[test]
 fn advisor_timeout_is_clamped_to_the_global_request_timeout() {
     let mut c = cfg();
-    // Unlimited: no per-request override at all — the global
-    // `request_timeout` (the reqwest client's own timeout) applies.
+    // Unlimited: no limit of its own — the caller applies the global
+    // `request_timeout`.
     c.timeout_secs = None;
     assert_eq!(advisor_timeout(&c, Duration::from_millis(300)), None);
     assert_eq!(advisor_timeout(&c, Duration::from_secs(30)), None);

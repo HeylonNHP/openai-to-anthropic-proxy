@@ -32,7 +32,7 @@ The table below spells each one out. A `—` means the option is file-only.
 | `upstream_base_url` | `UPSTREAM_BASE_URL` | (required) | Address of your OpenAI-compatible API. |
 | `upstream_api_key` | `UPSTREAM_API_KEY` | (required) | Your API key for that service. |
 | `upstream_path` | `UPSTREAM_PATH` | `/v1/responses` | Don't change unless your provider uses a different endpoint. |
-| `request_timeout_secs` | `REQUEST_TIMEOUT_SECS` | 600 | How long to wait before giving up on one request (10 minutes). |
+| `request_timeout_secs` | `REQUEST_TIMEOUT_SECS` | 600 | How long to wait before giving up on one upstream request (10 minutes). A streamed reply may run longer: there it limits only the silence. |
 | `listen_addr` | `LISTEN_ADDR` | `0.0.0.0:8085` | Where the proxy listens locally. |
 | `max_request_body_bytes` | `MAX_REQUEST_BODY_BYTES` | 33554432 | Biggest request Claude Code can send (32 MB). Leave alone. |
 | `min_output_tokens` | `MIN_OUTPUT_TOKENS` | 16 | Smallest output cap sent upstream. A client `max_tokens` below it (Claude Code probes with 1) is raised to this, because OpenAI-style servers reportedly refuse less than 16. `0` turns the floor off. |

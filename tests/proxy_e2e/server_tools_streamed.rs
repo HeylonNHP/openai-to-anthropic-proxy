@@ -5,69 +5,6 @@ use crate::harness::*;
 
 // ── Streamed executor runs ──
 
-/// One Responses SSE stream: `events` are `(type, payload fields)`; the
-/// `response.created` / `response.completed` envelope is added around them.
-/// The terminal event's `output` is empty, as many upstreams send it.
-fn sse_run(id: &str, events: &[(&str, serde_json::Value)], status: &str) -> String {
-    let envelope = |status: &str| {
-        serde_json::json!({
-            "id": id, "object": "response", "created_at": 1, "status": status,
-            "model": "gpt-4o-mini", "output": [],
-            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
-        })
-    };
-    let mut all = vec![(
-        "response.created",
-        serde_json::json!({"response": envelope("in_progress")}),
-    )];
-    all.extend(events.iter().cloned());
-    if status != "none" {
-        let terminal = if status == "completed" {
-            "response.completed"
-        } else {
-            "response.failed"
-        };
-        all.push((terminal, serde_json::json!({"response": envelope(status)})));
-    }
-    all.iter()
-        .map(|(kind, payload)| {
-            let mut data = payload.clone();
-            data["type"] = serde_json::json!(kind);
-            format!("event: {kind}\ndata: {data}\n\n")
-        })
-        .collect()
-}
-
-/// The events of an assistant text message at `output_index`.
-fn sse_text(output_index: u32, text: &str) -> Vec<(&'static str, serde_json::Value)> {
-    let item = |content: serde_json::Value, status: &str| {
-        serde_json::json!({
-            "type": "message", "id": format!("msg_{output_index}"),
-            "role": "assistant", "status": status, "content": content,
-        })
-    };
-    vec![
-        (
-            "response.output_item.added",
-            serde_json::json!({"output_index": output_index, "item": item(serde_json::json!([]), "in_progress")}),
-        ),
-        (
-            "response.output_text.delta",
-            serde_json::json!({
-                "item_id": format!("msg_{output_index}"), "output_index": output_index,
-                "content_index": 0, "delta": text,
-            }),
-        ),
-        (
-            "response.output_item.done",
-            serde_json::json!({
-                "output_index": output_index,
-                "item": item(serde_json::json!([{"type": "output_text", "text": text, "annotations": []}]), "completed"),
-            }),
-        ),
-    ]
-}
-
 /// The events of a function call at `output_index`.
 fn sse_call(
     output_index: u32,
@@ -104,17 +41,6 @@ fn sse_call(
             serde_json::json!({"output_index": output_index, "item": item(&args)}),
         ),
     ]
-}
-
-/// The Anthropic events of an SSE response body: `(type, payload)`.
-fn anthropic_events(text: &str) -> Vec<(String, serde_json::Value)> {
-    text.split("\n\n")
-        .filter_map(|chunk| {
-            let data = chunk.lines().find_map(|l| l.strip_prefix("data: "))?;
-            let v: serde_json::Value = serde_json::from_str(data).unwrap();
-            Some((v["type"].as_str().unwrap().to_owned(), v))
-        })
-        .collect()
 }
 
 /// Every content block is opened once, at the next index, and closed before

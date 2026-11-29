@@ -9,7 +9,7 @@
 //!
 //! Executor responses go through `Attempt::execute` (and may legitimately
 //! use `default_model` fallback). Advisor responses go through a plain
-//! `send_upstream_once` with an explicit per-request timeout: **no**
+//! `send_upstream_once` with its own total time limit: **no**
 //! `detect_model_rejection`, **no** `mappings_snapshot.default_model()`, no
 //! capability learning, no corrective retry. Applying the executor's
 //! fallback to the advisor would turn a second opinion into a self-review
@@ -53,7 +53,9 @@ use serde_json::Value;
 use crate::anthropic::{ResponseContentBlock, Usage};
 use crate::config::{AdvisorConfig, effective_limit};
 use crate::error::AppError;
-use crate::proxy::{AppState, Attempt, parse_upstream_body, send_upstream_once, token_usage};
+use crate::proxy::{
+    AppState, Attempt, Limit, parse_upstream_body, send_upstream_once, token_usage,
+};
 use crate::responses::{
     Input, InputContentPart, InputItem, OutputContentPart, OutputItem, ReasoningConfig,
     ResponsesRequest, ResponsesResponse, ResponsesUsage,
@@ -88,15 +90,12 @@ const RUNAWAY_CONSULTATION_THRESHOLD: usize = 10;
 /// broken advisor, each call costing the operator two upstream attempts.
 const MAX_FAILED_CONSULTATIONS: usize = 2;
 
-/// Clamp the advisor's own per-request timeout to the operator's global
-/// `request_timeout`. reqwest's per-request `.timeout()` OVERRIDES the
-/// client-level one, so a large `advisor.timeout_secs` must not be allowed
-/// to EXTEND the operator's bound.
+/// Clamp the advisor's own timeout to the operator's global
+/// `request_timeout`: a large `advisor.timeout_secs` must not EXTEND the
+/// operator's bound.
 ///
-/// `None` = **no per-request override** ("no limit"): the global
-/// `request_timeout` — the timeout the reqwest client itself was built
-/// with — still applies to every request, advisor or not. `Some(secs)` =
-/// that bound, clamped to the global one.
+/// `None` = **no limit of its own**: the caller applies the global
+/// `request_timeout`. `Some(secs)` = that bound, clamped to the global one.
 ///
 /// The "0 means no limit" rule is applied where the operator's input
 /// enters — in the config resolver, which turns a configured `0` into
@@ -721,11 +720,11 @@ async fn consult_once(
         &session_fingerprint(&attempt.outbound.input),
     );
     let url = attempt.url();
-    // `None` = no per-request timeout override ("no limit"): the global
-    // `request_timeout` — the timeout the reqwest client was built with —
-    // still applies.
-    let timeout = advisor_timeout(cfg, attempt.state.config.request_timeout);
-    let resp = send_upstream_once(&attempt.state, &url, &attempt.headers, &outbound, timeout)
+    // With no limit of its own ("no limit"), the call is still bounded by
+    // the global `request_timeout`, like every buffered call.
+    let request_timeout = attempt.state.config.request_timeout;
+    let limit = Limit::Total(advisor_timeout(cfg, request_timeout).unwrap_or(request_timeout));
+    let resp = send_upstream_once(&attempt.state, &url, &attempt.headers, &outbound, limit)
         .await
         .map_err(|e| ConsultError::from_app_error(&e))?;
 

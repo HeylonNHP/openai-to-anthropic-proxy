@@ -38,6 +38,27 @@ use crate::upstream_gate::GatedResponse;
 use eventsource_stream::Event as SseEvent;
 use eventsource_stream::EventStreamError;
 
+/// The HTTP client for every call to the upstream model.
+///
+/// It bounds only SILENCE: `request_timeout` without a byte, both before the
+/// reply starts and between its parts. A total limit would cut off a healthy
+/// streamed reply that is simply long. Every request that is not streamed sets
+/// its own total with `.timeout()`.
+pub fn upstream_client(request_timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .read_timeout(request_timeout)
+        .build()
+}
+
+/// What limits one upstream request, on top of the client's silence bound.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Limit {
+    /// A streamed reply: no limit on how long it takes in all.
+    Stream,
+    /// A reply read whole: it must be complete within this.
+    Total(Duration),
+}
+
 /// Shared state passed to every handler.
 ///
 /// `config` holds the static, startup-only settings (listen address,
@@ -423,7 +444,7 @@ async fn collect_model_rows(
         "{}/v1/models",
         state.config.upstream_base_url.trim_end_matches('/')
     );
-    let mut req = state.client.get(&url);
+    let mut req = state.client.get(&url).timeout(state.config.request_timeout);
     let api_key = state.config.upstream_api_key.clone();
     let key = if api_key.is_empty() {
         None
@@ -781,16 +802,16 @@ async fn handle_messages(
 /// One POST to the upstream with the shared headers. Extracted from the
 /// retry loop so the hidden validation-retry path can reuse it.
 ///
-/// `timeout` is optional and overrides the client-level `request_timeout`
-/// for THIS request only (reqwest documents that behaviour). The advisor's
-/// own consultation uses it to keep a hung reviewer model from stalling the
-/// whole turn; ordinary executor calls pass `None`.
+/// `limit` must match the body: [`Limit::Stream`] only for a request that
+/// asks for a stream. A buffered call passes its total, normally
+/// `request_timeout`; the advisor and web search compaction may pass less, to
+/// keep a hung side call from stalling the whole turn.
 pub(crate) async fn send_upstream_once<B: serde::Serialize + Sync + ?Sized>(
     state: &AppState,
     url: &str,
     headers: &HeaderMap,
     outbound: &B,
-    timeout: Option<Duration>,
+    limit: Limit,
 ) -> Result<GatedResponse, AppError> {
     let mut upstream_req = state
         .client
@@ -798,7 +819,7 @@ pub(crate) async fn send_upstream_once<B: serde::Serialize + Sync + ?Sized>(
         .header(header::CONTENT_TYPE, "application/json")
         .bearer_auth(&state.config.upstream_api_key)
         .json(outbound);
-    if let Some(timeout) = timeout {
+    if let Limit::Total(timeout) = limit {
         upstream_req = upstream_req.timeout(timeout);
     }
 
@@ -1010,6 +1031,16 @@ impl Attempt {
         upstream_url(&self.state.config)
     }
 
+    /// Send `outbound` once, limited as its `stream` flag calls for.
+    async fn send_once(&self, url: &str) -> Result<GatedResponse, AppError> {
+        let limit = if self.outbound.stream {
+            Limit::Stream
+        } else {
+            Limit::Total(self.state.config.request_timeout)
+        };
+        send_upstream_once(&self.state, url, &self.headers, &self.outbound, limit).await
+    }
+
     /// Send repeatedly until the upstream answers with a success status.
     /// Owns the `capabilities.apply_known` before the first send and after
     /// a fallback re-translation, the parameter-strip retry (bounded by
@@ -1029,8 +1060,7 @@ impl Attempt {
             );
         }
         loop {
-            let resp =
-                send_upstream_once(&self.state, url, &self.headers, &self.outbound, None).await?;
+            let resp = self.send_once(url).await?;
             let status = resp.status();
             if status.is_success() {
                 break Ok(resp);
@@ -1266,8 +1296,7 @@ impl Attempt {
                 &upstream_resp_body,
                 &violations,
             );
-            let resp =
-                send_upstream_once(&self.state, url, &self.headers, &self.outbound, None).await?;
+            let resp = self.send_once(url).await?;
             if !resp.status().is_success() {
                 // Upstream error on the retry: keep the original
                 // (already-successful) response body for error mapping.
