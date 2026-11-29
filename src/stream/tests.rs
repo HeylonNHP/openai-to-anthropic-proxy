@@ -1567,3 +1567,20 @@ fn cache_counts_reported_early_survive_a_silent_terminal_event() {
         assert!(usage.input_tokens <= 3, "{label}: {}", usage.input_tokens);
     }
 }
+
+#[test]
+fn a_message_opened_early_is_not_opened_again() {
+    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    assert!(matches!(
+        t.start_message(),
+        Some(StreamEvent::MessageStart { .. })
+    ));
+    assert!(t.start_message().is_none());
+    let rest = t.finish();
+    assert!(
+        !rest
+            .iter()
+            .any(|e| matches!(e, StreamEvent::MessageStart { .. })),
+        "{rest:?}"
+    );
+}

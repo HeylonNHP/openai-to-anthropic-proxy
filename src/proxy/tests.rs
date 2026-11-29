@@ -330,18 +330,91 @@ async fn the_plain_stream_restarts_the_keep_alive_on_content() {
     );
 }
 
+/// A terminal event carrying usage.
+const COMPLETED_WITH_USAGE: &str = r#"{"type":"response.completed","response":{"id":"resp_1","object":"response","created_at":0,"status":"completed","model":"test-model","output":[],"usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6}}}"#;
+
+/// An upstream whose events the test sends when it likes; dropping the
+/// sender ends it.
+fn fed_upstream() -> (
+    tokio::sync::mpsc::UnboundedSender<&'static str>,
+    impl Stream<Item = Result<SseEvent, EventStreamError<reqwest::Error>>> + Unpin,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+    let events = futures_util::stream::unfold(rx, |mut rx| async move {
+        let data = rx.recv().await?;
+        let event = SseEvent {
+            data: data.to_owned(),
+            ..SseEvent::default()
+        };
+        Some((Ok::<_, EventStreamError<reqwest::Error>>(event), rx))
+    });
+    // Fused: the translator stream polls once more after the end.
+    (tx, Box::pin(events.fuse()))
+}
+
+/// Everything the stream has ready right now.
+fn drain<S>(stream: &mut S) -> String
+where
+    S: Stream<Item = Result<Bytes, std::io::Error>> + Unpin,
+{
+    let mut out = String::new();
+    while let Poll::Ready(Some(Ok(bytes))) = poll_once(stream) {
+        out.push_str(std::str::from_utf8(&bytes).expect("the chunk is UTF-8"));
+    }
+    out
+}
+
+/// An upstream slow to send its first event: the message is opened for it
+/// after one interval, then kept alive.
 #[tokio::test(start_paused = true)]
-async fn the_plain_stream_does_not_ping_before_the_message_starts() {
-    // The upstream says nothing at all: there is no message yet, so
-    // there is nothing to keep alive.
-    let mut stream = translator_stream(upstream(&[]));
-    assert!(poll_once(&mut stream).is_pending());
-    tokio::time::advance(PING_INTERVAL * 2).await;
+async fn a_silent_upstream_gets_the_message_opened_and_pinged() {
+    let (events, inner) = fed_upstream();
+    let mut stream = translator_stream(inner);
     assert!(poll_once(&mut stream).is_pending());
 
-    // The upstream sends content without the `response.created` that
-    // opens the message. The keep-alive is running now, but it must
-    // still wait for the message itself.
+    tokio::time::advance(PING_INTERVAL).await;
+    let first = chunk(poll_once(&mut stream));
+    assert!(first.starts_with("event: message_start"), "{first}");
+
+    assert!(poll_once(&mut stream).is_pending());
+    tokio::time::advance(PING_INTERVAL).await;
+    let second = chunk(poll_once(&mut stream));
+    assert!(second.starts_with("event: ping"), "{second}");
+
+    // The real events follow without opening the message again, and the
+    // closing delta has the usage the opening could not.
+    for event in [CREATED, DELTA, COMPLETED_WITH_USAGE] {
+        events.send(event).unwrap();
+    }
+    let rest = drain(&mut stream);
+    assert!(!rest.contains("event: message_start"), "{rest}");
+    assert!(rest.contains("hello"), "{rest}");
+    assert!(rest.contains(r#""input_tokens":4"#), "{rest}");
+    assert!(
+        rest.trim_end()
+            .ends_with(r#"data: {"type":"message_stop"}"#),
+        "{rest}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upstream_that_ends_after_a_silence_gets_one_error() {
+    let (events, inner) = fed_upstream();
+    let mut stream = translator_stream(inner);
+    assert!(poll_once(&mut stream).is_pending());
+    tokio::time::advance(PING_INTERVAL).await;
+    assert!(chunk(poll_once(&mut stream)).starts_with("event: message_start"));
+
+    drop(events);
+    let rest = drain(&mut stream);
+    assert!(!rest.contains("event: message_start"), "{rest}");
+    assert_eq!(rest.matches("event: error").count(), 1, "{rest}");
+}
+
+/// Content without the `response.created` that opens the message: it is too
+/// late to open it, so the keep-alive stays quiet.
+#[tokio::test(start_paused = true)]
+async fn the_plain_stream_does_not_open_a_message_after_content() {
     let mut stream = translator_stream(upstream(&[DELTA]));
     let first = chunk(poll_once(&mut stream));
     assert!(first.contains("event: content_block_delta"), "{first}");

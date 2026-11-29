@@ -781,31 +781,18 @@ written. Nothing was run against a live upstream.
     longer be reached and are still there.
   - Severity: medium.
 
-- [ ] **I4. Silence between the committed HTTP 200 and the first SSE event**
-  - Where: `src/proxy.rs:1810-1822` (`note_sent` sets `message_started` only
-    when a `message_start` frame was produced); `src/proxy.rs:2000-2010`
-    (the `ping` fires only when `message_started`); `src/stream.rs:266-286`
-    (`message_start` is emitted only when the first upstream event arrives).
-  - Problem: the early-start deadline covers only `execute()` (queue,
-    backoff, headers). When the upstream's headers arrive inside
-    `START_AFTER` but its first event (`response.created`) comes later,
-    `render_streaming` has already committed 200 with no placeholder, and
-    the ping gate stays shut until that first event — unbounded body
-    silence. B5 scoped its "cannot cover" remark to the pre-headers case
-    (which B8's early start then covered), and both keep-alive bodies
-    (`early_start::keep_alive_stream`, the server-loop's
-    `keep_alive_response`) ping from the moment `message_start` goes out —
-    this post-headers window on the plain path is the one left open.
-  - Client impact: *unverified* frequency — but axum commits headers with
-    the response while Claude Code's watchdog counts body bytes, so an
-    upstream buffering its first event past ~300 s trips the byte watchdog
-    (B5's documented abort + full re-send, tokens paid twice); shorter
-    stalls just sit silent against the design goal in `early_start.rs`'s
-    module doc.
-  - Fix: after `render_streaming` commits, if no first event arrives within
-    one ping interval, send the placeholder `message_start` (as the
-    early-start body does) or lift the `message_started` gate with a
-    synthetic start.
+- [x] **I4. Silence between the committed HTTP 200 and the first SSE event**
+  - Where: `src/proxy.rs` (`TranslatorStream`), `src/stream.rs`
+    (`start_message`).
+  - Problem: once the upstream's headers arrived, the plain path sent no
+    byte and no `ping` until the upstream's first event.
+  - Fix: the keep-alive timer starts on the first poll. If it fires before
+    anything was sent, the translator's `message_start` goes out and the
+    pings follow.
+  - Not covered: an upstream whose first output is content with no
+    `response.created` before it still gets no pings. A hung upstream is
+    now kept open towards the client until `request_timeout_secs` of silence
+    ends it with an in-stream error.
   - Severity: medium.
 
 - [x] **I5. A client `WebSearch` call is also presented as a completed server search**
@@ -1115,6 +1102,5 @@ start (placeholder `message_start` + pings) instead of silence before the
 first byte.
 
 Section I came from the 2026-11-28 pass (decompiled client + source
-re-read). Its medium entries are B-class response-correctness work and
-deserve the next look alongside A7 and B6: I4 (post-200 first-event
-silence). I6–I9 are catalogue-and-warn work in the D2/D4/D5 vein.
+re-read). Its medium entries are done. I6–I9 are catalogue-and-warn work in
+the D2/D4/D5 vein.

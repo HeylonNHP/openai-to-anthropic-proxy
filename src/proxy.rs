@@ -1813,15 +1813,18 @@ where
     /// Output sink for the response log line. Cloned cheaply (Arc inside).
     sink: crate::tui::OutputSink,
     /// Keep-alive timer: it fires when the client has heard nothing for
-    /// [`PING_INTERVAL`], and a `ping` goes out. It is `None` until the
-    /// message starts — the timer is created then, so building the
-    /// stream needs no runtime. Once it exists it is polled on every
+    /// [`PING_INTERVAL`]. A `ping` goes out then, or, if nothing at all
+    /// has been sent, the `message_start`. It is created on the first
+    /// pass, so building the stream needs no runtime, and polled on every
     /// pass, so its waker is always registered and the timer can be
     /// restarted safely.
     ping_timer: Option<Pin<Box<tokio::time::Sleep>>>,
     /// Whether `message_start` has gone out. A `ping` before it would
     /// break the event order, so the keep-alive waits for it.
     message_started: bool,
+    /// Whether anything has gone out. Content sent without a
+    /// `message_start` leaves it too late to open the message.
+    sent_any: bool,
     /// True when the early-start placeholder already went out: the
     /// response body is then wrapped in `early_start::keep_alive_stream`,
     /// which owns the pings, so this translator must never start its own
@@ -1864,6 +1867,7 @@ where
             sink: config.sink,
             ping_timer: None,
             message_started: false,
+            sent_any: false,
             external_keepalive: config.placeholder_sent,
         }
     }
@@ -1908,11 +1912,11 @@ where
 
     /// Record that `events` went to the client.
     ///
-    /// The keep-alive restarts on every byte the client hears, and it
-    /// starts for good once `message_start` has been sent. When the body
-    /// already pings externally (early-start placeholder), no timer is
-    /// ever created here.
+    /// The keep-alive restarts on every byte the client hears. When the
+    /// body already pings externally (early-start placeholder), no timer
+    /// is ever created here.
     fn note_sent(&mut self, events: &[StreamEvent]) {
+        self.sent_any = true;
         if events
             .iter()
             .any(|event| matches!(event, StreamEvent::MessageStart { .. }))
@@ -1973,6 +1977,10 @@ where
                     Poll::Ready(Some(_)) => continue,
                     _ => return Poll::Ready(None),
                 }
+            }
+            // The silence before the first event counts too.
+            if this.ping_timer.is_none() && !this.external_keepalive {
+                this.restart_ping();
             }
             // Poll the keep-alive on every pass. That registers its
             // waker, so the task wakes when the timer expires, and it
@@ -2104,14 +2112,27 @@ where
                 }
                 Poll::Pending => {
                     // The upstream is quiet. If the keep-alive has
-                    // expired and the message has started, send a `ping`
-                    // so the client knows the connection is alive.
-                    if ping_due && this.message_started {
-                        this.restart_ping();
-                        let events = [StreamEvent::Ping {}];
-                        return Poll::Ready(Some(Ok(encode_sse_events(&events))));
+                    // expired, send something so the client knows the
+                    // connection is alive: a `ping` in an open message,
+                    // else the `message_start` that opens one.
+                    if !ping_due {
+                        return Poll::Pending;
                     }
-                    return Poll::Pending;
+                    let event = if this.message_started {
+                        Some(StreamEvent::Ping {})
+                    } else if this.sent_any {
+                        None
+                    } else {
+                        this.translator
+                            .as_mut()
+                            .and_then(StreamTranslator::start_message)
+                    };
+                    let Some(event) = event else {
+                        return Poll::Pending;
+                    };
+                    let events = [event];
+                    this.note_sent(&events);
+                    return Poll::Ready(Some(Ok(encode_sse_events(&events))));
                 }
             }
         }

@@ -329,10 +329,12 @@ event goes out every 10 seconds of silence — the same event Anthropic's own
 API sends, and the same cadence the server-tool path uses. Claude Code counts
 the bytes of a `ping` as activity: without them a reasoning model that goes
 quiet for five minutes trips Claude Code's stream-idle watchdog, which aborts
-the turn and retries the whole request. The keep-alive starts once
-`message_start` has been sent (a `ping` before it would break the event
-order), restarts whenever the client hears something else, and stops with the
-message.
+the turn and retries the whole request. A `ping` may not come before
+`message_start`, so if the upstream has answered but sends no event for 10
+seconds, the proxy opens the message itself (zero usage; the closing
+`message_delta` carries the real figures) and pings from then on. The
+keep-alive restarts whenever the client hears something else, and stops with
+the message.
 
 The same protection covers the wait *before* the upstream's first byte. A
 streaming request whose upstream has not answered within ten seconds

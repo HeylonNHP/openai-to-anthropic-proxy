@@ -241,6 +241,16 @@ impl StreamTranslator {
         self.started = true;
     }
 
+    /// Open the message now, before the upstream has said anything, so that
+    /// a quiet start can be kept alive. `None` if it is already open.
+    pub fn start_message(&mut self) -> Option<StreamEvent> {
+        if self.started {
+            return None;
+        }
+        self.started = true;
+        Some(self.build_message_start())
+    }
+
     /// Whether a refusal has been seen on the wire.
     #[must_use]
     pub const fn refused(&self) -> bool {
