@@ -288,11 +288,24 @@ so the proxy can only approximate it.
 
 ## D. Request features that are silently dropped
 
-- [ ] **D1. Structured outputs (`output_config.format` / `output_format`)**
-  - Where: `src/anthropic.rs:91-94` (`OutputConfig` has only `effort`),
-    `src/translate.rs:344` (`text` always `None`), `src/responses.rs:292`
-  - Fix: map to the Responses `text.format` json_schema.
-  - Severity: low for the interactive CLI, high for `--json-schema` and SDK use.
+- [x] **D1. Structured outputs (`output_config.format` / `output_format`)**
+  - Where: `src/structured_output.rs`; the refusal rewording is in
+    `src/proxy.rs` (`send_success`) and `src/capabilities.rs`
+    (`rejected_output_format`).
+  - Fixed: mapped to the Responses `text.format` json_schema, schema
+    unchanged, `strict` only when it already meets strict rules. An upstream
+    that refuses the format gets reworded to a 400 Claude Code recognises.
+  - Client use (read from Claude Code 2.1.332's embedded JS): sent for session
+    titles, rename names, prompt hooks and `/ship` texts, also to a custom
+    base URL unless Claude Code is in gateway mode.
+  - Not covered: an upstream that ignores `text.format` behaves as before. A
+    refusal worded unlike the recognised ones is passed on unchanged, so
+    those requests fail where the field used to be dropped
+    (`CLAUDE_CODE_DISABLE_STRUCTURED_OUTPUTS` is the client-side way out). A
+    refusal inside an upstream stream or a `status: failed` reply is not
+    reworded. After an early stream start (a queued or backing-off request)
+    it is reworded but arrives as an in-stream `error`, which the client's
+    400 check cannot match. Nothing run against a live upstream.
 
 - [ ] **D2. Warn when beta-only fields are dropped**
   - Where: `src/anthropic.rs:38-86`

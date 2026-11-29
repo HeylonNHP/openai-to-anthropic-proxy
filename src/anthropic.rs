@@ -33,7 +33,8 @@
 //! **are** handled (see `translate.rs` and `tools/`). So are
 //! `output_config.effort` and `thinking.type = "disabled"` (see
 //! [`OutputConfig`] / [`ThinkingConfig`]); they drive the upstream
-//! reasoning-effort selection.
+//! reasoning-effort selection. `output_config.format` becomes the upstream's
+//! `text.format` (see `structured_output.rs`).
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -79,9 +80,14 @@ pub struct CreateMessageRequest {
     /// effort control). Carries the effort value the client selected
     /// (`low`/`medium`/`high`/`xhigh`/`max`). The proxy translates
     /// this into the upstream's `reasoning.effort` via the configured
-    /// effort map; it is not forwarded verbatim.
+    /// effort map; it is not forwarded verbatim. It also carries the
+    /// structured-output `format`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_config: Option<OutputConfig>,
+
+    /// The deprecated spelling of `output_config.format`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_format: Option<Value>,
 
     /// Thinking configuration. The proxy specifically cares about
     /// `type: "disabled"`, which takes precedence over
@@ -98,6 +104,10 @@ pub struct CreateMessageRequest {
 pub struct OutputConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The structured-output format, kept loose so an unknown one does not
+    /// fail the whole request. See `src/structured_output.rs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<Value>,
 }
 
 /// Claude's request-level `thinking` object.

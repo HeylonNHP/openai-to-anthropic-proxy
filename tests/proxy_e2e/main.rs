@@ -30,6 +30,7 @@ mod server_tool_options;
 mod server_tools;
 mod server_tools_streamed;
 mod stream_mismatch;
+mod structured_output;
 mod timeouts;
 mod tool_repair;
 mod translate;

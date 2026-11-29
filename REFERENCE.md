@@ -300,6 +300,7 @@ fails the test run.
 - `tool_use.input` is serialized to JSON for OpenAI `arguments`.
 - `tools[]` is mapped through with JSON Schema parameters preserved.
 - `tool_choice`, `temperature`, `top_p`, and `max_tokens` are forwarded.
+- Structured outputs: `output_config.format` (or the deprecated `output_format`) of type `json_schema` becomes `text.format`, with the schema unchanged. `strict` is set only when the schema already meets the strict rules (an object root; every object closed with all its properties required; no keywords outside a small set), so an optional property stays optional but is not enforced by the upstream. If the upstream refuses the format as unsupported, the client gets a 400 beginning `output_config.format: Extra inputs are not permitted`, which Claude Code answers by resending without it.
 - `stop_sequences` are **not** forwarded — the Responses API has no `stop` field. The proxy logs a warning when it drops them.
 - Assistant `thinking` blocks (extended thinking) are replayed upstream according to `[reasoning_replay]`: by default the reasoning text is folded into the assistant message, so the model keeps its memory of its own prior reasoning. See [proxy.json-guide.md](./proxy.json-guide.md#reasoning-replay).
 - `stream: true` also enables usage reporting from the upstream.

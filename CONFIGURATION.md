@@ -226,6 +226,7 @@ Any of these will do it:
 | Variable | What it does |
 | --- | --- |
 | `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | Stops Claude Code's background traffic (updates, tips, error reporting). Handy behind a proxy. |
+| `CLAUDE_CODE_DISABLE_STRUCTURED_OUTPUTS` | Set to `1` if session titles or prompt hooks fail with a 400 from your upstream about structured output or `text.format`. Claude Code then stops asking for a JSON schema (read from the 2.1.332 bundle, not tried). |
 | `CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS` | How long Claude Code waits for the proxy's `/v1/models` (default 3000). |
 | `ANTHROPIC_CUSTOM_MODEL_OPTION` | Adds an extra entry to the `/model` picker. |
 

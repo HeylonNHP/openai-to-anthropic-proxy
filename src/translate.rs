@@ -358,7 +358,7 @@ pub fn anthropic_to_responses_with(
                 effort,
                 ..ReasoningConfig::default()
             }),
-        text: None,
+        text: crate::structured_output::text_config(req),
         temperature: req.temperature,
         top_p: req.top_p,
         max_output_tokens: Some(req.max_tokens),

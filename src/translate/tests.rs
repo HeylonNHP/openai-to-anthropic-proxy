@@ -37,6 +37,7 @@ fn fixture_request() -> CreateMessageRequest {
         stream: Some(false),
         metadata: None,
         output_config: None,
+        output_format: None,
         thinking: None,
     }
 }

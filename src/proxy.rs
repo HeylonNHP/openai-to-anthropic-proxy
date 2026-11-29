@@ -1180,6 +1180,23 @@ impl Attempt {
                 continue;
             }
 
+            // An upstream without structured outputs: say so in the words the
+            // client acts on. Not retried here, since the caller relies on
+            // the format, and not a reason to change model.
+            if !overflow
+                && self
+                    .outbound
+                    .text
+                    .as_ref()
+                    .is_some_and(|t| t.format.is_some())
+                && let Some(message) = capabilities::rejected_output_format(status, &body)
+            {
+                return Err(AppError::upstream(
+                    StatusCode::BAD_REQUEST,
+                    crate::structured_output::refusal_message(&message),
+                )
+                .with_retry_after(retry_after));
+            }
             // Decide whether to retry with the default model. The retry
             // happens before any response bytes are written to the client
             // (streaming or not), so it is safe for both paths. Only one

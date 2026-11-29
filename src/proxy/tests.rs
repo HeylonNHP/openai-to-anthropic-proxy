@@ -16,6 +16,7 @@ fn synthetic_message_id_uses_msg_prefix() {
         stream: Some(true),
         metadata: None,
         output_config: None,
+        output_format: None,
         thinking: None,
     };
     let id = synthetic_message_id(&req);

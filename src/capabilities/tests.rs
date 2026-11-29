@@ -222,3 +222,30 @@ fn sample_request() -> ResponsesRequest {
         prompt_cache_options: None,
     }
 }
+
+#[test]
+fn only_a_refusal_of_the_format_itself_counts_as_one() {
+    let refused = |body| rejected_output_format(StatusCode::BAD_REQUEST, body);
+    for body in [
+        r#"{"error":{"message":"Unsupported parameter: 'text'.","param":null}}"#,
+        r#"{"error":{"message":"not supported here","param":"text.format"}}"#,
+        "response_format of type json_schema is not supported",
+    ] {
+        assert!(refused(body).is_some(), "{body}");
+    }
+    for body in [
+        // The schema is wrong, not the feature.
+        r#"{"error":{"message":"Invalid schema for response_format 'x': 'allOf' is not permitted."}}"#,
+        r#"{"error":{"message":"Unsupported parameter: 'temperature'.","param":"temperature"}}"#,
+        r#"{"error":{"message":"input[0].content[0].type 'text' is invalid"}}"#,
+    ] {
+        assert!(refused(body).is_none(), "{body}");
+    }
+    assert!(
+        rejected_output_format(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "json_schema not supported"
+        )
+        .is_none()
+    );
+}
