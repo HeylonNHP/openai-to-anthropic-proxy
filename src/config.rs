@@ -41,8 +41,12 @@ pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 ///
 /// OpenAI-style servers reportedly refuse anything below 16 (an HTTP 400),
 /// while Anthropic accepts `max_tokens` of 0 (a cache pre-warm) and Claude Code
-/// reportedly probes with 1. `min_output_tokens = 0` turns the floor off.
-pub const DEFAULT_MIN_OUTPUT_TOKENS: u32 = 16;
+/// reportedly probes with 1. 512 rather than 16 because a reasoning upstream
+/// spends the cap on its reasoning before the answer: Claude Code's auto-mode
+/// safety check asks for 64 tokens, got reasoning only (`max_output_tokens`
+/// reached) and read that as "no usable answer", denying the tool call; 512
+/// fixed it in practice. `min_output_tokens = 0` turns the floor off.
+pub const DEFAULT_MIN_OUTPUT_TOKENS: u32 = 512;
 
 /// How many times the proxy re-sends a request the upstream refused with a
 /// `429` before it gives up and reports the rate limit to the client.
@@ -1196,7 +1200,7 @@ impl Config {
             })
         });
 
-        // `min_output_tokens`: env wins over file, default 16, `0` = no floor.
+        // `min_output_tokens`: env wins over file, default 512, `0` = no floor.
         let min_output_tokens = pick_u64(
             file.and_then(|f| f.min_output_tokens),
             env.min_output_tokens,

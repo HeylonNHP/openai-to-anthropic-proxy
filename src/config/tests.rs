@@ -2091,10 +2091,10 @@ fn an_unknown_reasoning_summary_warns_and_falls_back_to_auto() {
 // ─── min_output_tokens ──────────────────────────────────────────────────────
 
 #[test]
-fn min_output_tokens_defaults_to_16() {
+fn min_output_tokens_defaults_to_512() {
     let cfg = Config::resolve(None, &env_with_required()).unwrap();
     assert_eq!(cfg.min_output_tokens, DEFAULT_MIN_OUTPUT_TOKENS);
-    assert_eq!(cfg.min_output_tokens, 16);
+    assert_eq!(cfg.min_output_tokens, 512);
 }
 
 #[test]
