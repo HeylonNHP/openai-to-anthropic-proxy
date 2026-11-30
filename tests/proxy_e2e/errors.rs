@@ -64,9 +64,28 @@ async fn overload_statuses_are_reported_as_overloaded_error() {
 #[tokio::test]
 async fn a_403_is_a_permission_error() {
     let (res, _) = post_with_upstream_error(403, r#"{"error":{"message":"no"}}"#, &[]).await;
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    // A refused credential is the proxy's, not the client's: a 502.
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(res.headers()["x-should-retry"], "false");
     let body: serde_json::Value = res.json().await.unwrap();
-    assert_eq!(body["error"]["type"], "permission_error");
+    assert_eq!(body["error"]["type"], "api_error");
+}
+
+/// A 404 that is not about the model (a wrong upstream URL) is a 502, but one
+/// that says the model does not exist stays a 404, which Claude Code reports as
+/// "an issue with the selected model".
+#[tokio::test]
+async fn a_404_is_a_502_unless_it_names_a_missing_model() {
+    let (res, _) = post_with_upstream_error(404, r#"{"error":{"message":"no route"}}"#, &[]).await;
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+
+    let (res, _) = post_with_upstream_error(
+        404,
+        r#"{"error":{"message":"The model `gpt-4o` does not exist","code":"model_not_found"}}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

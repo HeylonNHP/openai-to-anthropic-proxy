@@ -417,6 +417,7 @@ pub(crate) async fn drive(
         // is not streaming) starts the response from its own skeleton.
         out.start(|| {
             let mut skeleton = crate::translate::responses_to_anthropic(&resp, &attempt.registry);
+            skeleton.model.clone_from(&attempt.req.model);
             skeleton.content.clear();
             skeleton
         });
@@ -660,7 +661,7 @@ async fn run_streamed(
         out,
         crate::tools::server_loop::live::RunContext {
             msg_id,
-            model: attempt.outbound.model.clone(),
+            model: attempt.req.model.clone(),
             registry: attempt.registry.clone(),
             hidden: names,
         },

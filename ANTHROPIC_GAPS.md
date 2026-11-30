@@ -1148,7 +1148,7 @@ proof. Whether an upstream rejects a given shape was not tested.
     placeholder tool. Users can set `ENABLE_TOOL_SEARCH=false` meanwhile.
   - Severity: medium. Extends D4 and D5.
 
-- [ ] **J2. Upstream 401/403/404 pass through, and Claude Code retries a 401**
+- [x] **J2. Upstream 401/403/404 pass through, and Claude Code retries a 401**
   - Client: a 401 shows "Please run /login" and is retried; a 404 shows
     "There's an issue with the selected model".
   - Proxy: `into_response` keeps the upstream status as it is
@@ -1159,8 +1159,16 @@ proof. Whether an upstream rejects a given shape was not tested.
   - Fix: map an upstream 401/403 to 502 `api_error` (as the failed-response
     path already does), with a message naming the upstream.
   - Severity: medium. Not covered by F2 (type mapping) or H6 (message text).
+  - Fixed 2026-11-30 (`client_status_for_upstream` in `src/error.rs`): an
+    upstream 401 or 403 now reaches the client as a 502 `api_error`, with the
+    upstream's answer still in the message. A 404 does too, except one the
+    upstream words as a missing *model* (`model_rejection`), which stays a
+    404 so Claude Code still says "an issue with the selected model" where
+    that is true. This applies to the HTTP path and to an SSE `error` body.
+    The proxy's own 401 (bad `X-Proxy-Key`) and 404 (`GET /v1/models/{id}`)
+    are unchanged.
 
-- [ ] **J3. The proxy never sets `x-should-retry`**
+- [x] **J3. The proxy never sets `x-should-retry`**
   - Client: 429 and every 5xx are retried (10 attempts, 32 s cap, so roughly
     2.5 to 3 minutes) unless the response says `x-should-retry: false`.
   - Proxy: no `x-should-retry` anywhere in `src/`. A passed-through
@@ -1169,6 +1177,11 @@ proof. Whether an upstream rejects a given shape was not tested.
     times before it is shown.
   - Fix: send `x-should-retry: false` on errors the proxy knows are permanent.
   - Severity: medium.
+  - Fixed 2026-11-30 (`upstream_failure_is_permanent` in `src/error.rs`):
+    the header is sent on an upstream 401, 403 or 404, and on a 429 whose
+    body says `insufficient_quota`. An ordinary 429 or 5xx is left to the
+    client. Not covered: other spent-quota wordings (only the OpenAI code is
+    recognised), and the proxy's own `X-Proxy-Key` 401.
 
 - [ ] **J4. No ceiling on `max_tokens`**
   - Client: asks for 32000 on an unrecognised model, 64000 on opus/sonnet-5
@@ -1210,7 +1223,7 @@ proof. Whether an upstream rejects a given shape was not tested.
     hooks. Static only.
   - Severity: medium (was "low for the interactive CLI").
 
-- [ ] **J7. An error path closes a cut-off tool call as a complete block**
+- [x] **J7. An error path closes a cut-off tool call as a complete block**
   - The same flaw B2 fixed for `max_tokens`, on the error path. `emit_error`
     and the `Failed`/`Error` arms call `finalize`, which closes the open tool
     block with repaired arguments, then send `error`. On an in-stream
@@ -1219,8 +1232,15 @@ proof. Whether an upstream rejects a given shape was not tested.
   - Impact: a call whose required parameters had all finished still runs;
     otherwise it usually fails validation. Static for the client half.
   - Severity: low-medium.
+  - Fixed 2026-11-30 (`finalize_after_error` in `src/stream.rs`): on the
+    `Failed`, `Error` and `emit_error` paths a tool call whose arguments had
+    not arrived in full is left open, with no input sent and no
+    `content_block_stop`, then `error` follows, as Anthropic's own stream does
+    when it fails mid-call. Text and thinking blocks, and calls whose
+    arguments did arrive, are closed as before. Not changed: `close_blocks`
+    (the server-tool loop's own close).
 
-- [ ] **J8. `message.model` echoes the upstream name, which makes thinking history "foreign"** (refines G3)
+- [x] **J8. `message.model` echoes the upstream name, which makes thinking history "foreign"** (refines G3)
   - Client: an assistant message whose `model` differs from the requested one
     is treated as foreign, and signed thinking blocks are stripped from it
     when the next request is built. The set of served models is in memory
@@ -1232,6 +1252,13 @@ proof. Whether an upstream rejects a given shape was not tested.
     prompt-cache miss. Only matters once C1 produces signed blocks.
   - Fix: echo the model the client asked for.
   - Severity: low-medium. Answers G3's "unverified" question.
+  - Fixed 2026-11-30: every reply path now carries the client's model name
+    (`attempt.req.model`), not the upstream's and not the alias-resolved one:
+    the streamed translator no longer takes the name from the upstream's
+    `response.created`, the early-start placeholder, the buffered message and
+    the server-tool loop's skeleton and live translator all use it. The
+    upstream's name is still in the logs and stats. This does not by itself
+    bring back thinking replay; that needs C1.
 
 - [ ] **J9. A per-conversation billing header is forwarded as instructions**
   - Client: `system[0]` is `x-anthropic-billing-header: cc_version=...; cc_entrypoint=...;`

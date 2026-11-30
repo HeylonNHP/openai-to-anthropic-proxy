@@ -94,6 +94,40 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     Some(wait.min(MAX_RETRY_AFTER))
 }
 
+/// The status the client is sent for an upstream failure.
+///
+/// An upstream 401 or 403 describes the proxy's own credentials, not the
+/// client's. Claude Code reads a 401 as "run /login" (and retries it), so
+/// each is reported as a 502 `api_error`, the same as a failure the upstream
+/// reports inside a reply. The body still says what the upstream answered.
+///
+/// A 404 is reported the same way unless the upstream says the *model* does
+/// not exist: Claude Code reads a 404 as "there's an issue with the selected
+/// model", which is the right message for that and a wrong one for a bad
+/// upstream URL. Any other status is passed on as it is.
+fn client_status_for_upstream(status: StatusCode, body: &str) -> StatusCode {
+    match status.as_u16() {
+        401 | 403 => StatusCode::BAD_GATEWAY,
+        404 if crate::model_rejection::detect_model_rejection(404, body).is_none() => {
+            StatusCode::BAD_GATEWAY
+        }
+        _ => status,
+    }
+}
+
+/// Whether retrying an upstream failure can never help, so the client is told
+/// (`x-should-retry: false`) not to. Claude Code retries every 429 and 5xx
+/// for minutes unless the response says otherwise.
+///
+/// Permanent: a refused credential, a missing model or a wrong URL (401, 403,
+/// 404), and a 429 that says the quota is spent
+/// (`insufficient_quota`), which waiting does not clear. Everything else,
+/// including an ordinary rate limit, may be transient.
+fn upstream_failure_is_permanent(status: StatusCode, body: &str) -> bool {
+    matches!(status.as_u16(), 401 | 403 | 404)
+        || (status.as_u16() == 429 && body.to_ascii_lowercase().contains("insufficient_quota"))
+}
+
 /// The Anthropic error `type` for an HTTP status.
 const fn error_kind_for_status(status: u16) -> &'static str {
     match status {
@@ -264,7 +298,7 @@ impl AppError {
             Self::NotFound(msg) => ("not_found_error", msg.clone()),
             Self::ContextOverflow(msg) => (crate::context_overflow::ERROR_KIND, msg.clone()),
             Self::Upstream { status, body, .. } => (
-                error_kind_for_status(status.as_u16()),
+                error_kind_for_status(client_status_for_upstream(*status, body).as_u16()),
                 format!("upstream returned {status}: {body}"),
             ),
             Self::Internal(msg) => ("api_error", msg.clone()),
@@ -304,10 +338,10 @@ impl IntoResponse for AppError {
             // 4xx and 5xx upstream statuses are passed through, but if the
             // status itself is informational (1xx) or a success code (2xx/3xx)
             // we collapse to 502 — something is wrong if we got here.
-            Self::Upstream { status, .. }
+            Self::Upstream { status, body, .. }
                 if status.is_client_error() || status.is_server_error() =>
             {
-                *status
+                client_status_for_upstream(*status, body)
             }
             Self::Upstream { .. } => StatusCode::BAD_GATEWAY,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -315,6 +349,17 @@ impl IntoResponse for AppError {
 
         let body = self.anthropic_error_body();
         let mut response = (status, Json(body)).into_response();
+        if let Self::Upstream {
+            status: upstream,
+            body,
+            ..
+        } = &self
+            && upstream_failure_is_permanent(*upstream, body)
+        {
+            response
+                .headers_mut()
+                .insert("x-should-retry", HeaderValue::from_static("false"));
+        }
         if let Self::Upstream {
             retry_after: Some(wait),
             ..

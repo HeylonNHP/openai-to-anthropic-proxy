@@ -1448,7 +1448,7 @@ impl Attempt {
     /// in behind it.
     async fn run_streaming(mut self) -> Result<Response, AppError> {
         let url = self.url();
-        let placeholder = crate::early_start::placeholder_message(&self.outbound.model);
+        let placeholder = crate::early_start::placeholder_message(&self.req.model);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamTaskResult>();
         // The guard cancels the upstream call if the client goes away while
         // it is in flight: before the deadline this future is dropped (and
@@ -1527,7 +1527,9 @@ fn build_translator(
     let sse: EventStream<_> = byte_stream.eventsource();
 
     let msg_id = synthetic_message_id(&attempt.req);
-    let model = attempt.outbound.model.clone();
+    // The client's own model name, not the upstream's: see
+    // `StreamTranslator::capture_response_metadata`.
+    let model = attempt.req.model.clone();
     TranslatorStream::new(
         sse,
         TranslatorStreamConfig {
@@ -1637,6 +1639,8 @@ fn whole_message(
     upstream_resp_body: &responses::ResponsesResponse,
 ) -> crate::anthropic::Message {
     let mut anth = translate::responses_to_anthropic(upstream_resp_body, &attempt.registry);
+    // Echo the model the client asked for (see `StreamTranslator`).
+    anth.model.clone_from(&attempt.req.model);
     if attempt.req.max_tokens == 0 {
         into_prewarm_reply(&mut anth);
     }

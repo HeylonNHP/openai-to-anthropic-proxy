@@ -474,7 +474,8 @@ async fn non_model_404_does_not_fall_back() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    // Not retried, and not a missing model, so a 502 rather than a 404.
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
     let sent_bodies = upstream.received_all.lock().await.clone();
     assert_eq!(sent_bodies.len(), 1, "a non-model 404 must not retry");
 }

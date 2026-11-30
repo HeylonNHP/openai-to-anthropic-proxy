@@ -716,26 +716,19 @@ fn top_level_error_closes_open_tool_block_before_error() {
         param: None,
     });
 
-    // Walk the events returned by the error feed (the bridge
-    // calls `take_and_report_error`, which uses `emit_error`
-    // under the hood). The order must be:
-    //   1. content_block_stop (closing the open tool block)
-    //   2. error
-    //   3. message_stop
+    // The bridge calls `take_and_report_error`, which uses `emit_error`
+    // under the hood. A call that never got its arguments is left open (see
+    // `an_error_leaves_a_call_without_its_arguments_unclosed`), so the order is:
+    //   1. error
+    //   2. message_stop
     let evs = t.emit_error("upstream_error", "upstream closed");
-    let stop_idx = evs
-        .iter()
-        .position(|e| matches!(e, StreamEvent::ContentBlockStop { .. }));
     let err_idx = evs
         .iter()
         .position(|e| matches!(e, StreamEvent::Error { .. }));
     let msg_stop_idx = evs
         .iter()
         .position(|e| matches!(e, StreamEvent::MessageStop {}));
-    assert!(
-        stop_idx < err_idx,
-        "ContentBlockStop must precede Error in emit_error, got events={evs:?}"
-    );
+    assert!(err_idx.is_some(), "no error in {evs:?}");
     assert!(
         err_idx < msg_stop_idx,
         "Error must precede MessageStop in emit_error, got events={evs:?}"
@@ -816,7 +809,7 @@ fn feed_after_finish_is_noop() {
 }
 
 #[test]
-fn created_event_replaces_msg_id_and_model() {
+fn created_event_replaces_msg_id_but_keeps_the_clients_model() {
     let mut t = StreamTranslator::new(
         "synthetic".into(),
         "inbound".into(),
@@ -836,11 +829,13 @@ fn created_event_replaces_msg_id_and_model() {
         },
     };
     let evs = t.feed_event(&ev);
-    // message_start with the upstream id (prefixed msg_) and model.
+    // message_start with the upstream id (prefixed msg_), and the model the
+    // client asked for: Claude Code treats any other `model` as foreign and
+    // strips its signed thinking from the next request (J8).
     match &evs[0] {
         StreamEvent::MessageStart { message } => {
             assert_eq!(message.id, "msg_resp_real");
-            assert_eq!(message.model, "gpt-5.6-luna");
+            assert_eq!(message.model, "inbound");
         }
         _ => panic!("expected message_start"),
     }
@@ -974,9 +969,11 @@ fn emit_error_closes_open_content_blocks_before_error() {
     );
 }
 
+/// A cut-off tool call is not closed by an error (J7). Claude Code keeps the
+/// partial reply of a stream that errors and runs the calls that were closed,
+/// so closing a call on repaired fragments would run it on a guess.
 #[test]
-fn emit_error_after_open_tool_block_closes_it_first() {
-    // Same regression, but for an in-flight tool_use block.
+fn an_error_leaves_a_call_without_its_arguments_unclosed() {
     let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
     t.feed_event(&created_event());
     t.feed_event(&function_call_added(0, "call_1", "get_weather"));
@@ -984,17 +981,64 @@ fn emit_error_after_open_tool_block_closes_it_first() {
 
     let evs = t.emit_error("api_error", "upstream SSE error");
 
-    // content_block_stop for the open tool block must precede error.
-    let stop_idx = evs
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, StreamEvent::ContentBlockStop { .. })),
+        "the call must stay open, got {evs:?}"
+    );
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, StreamEvent::ContentBlockDelta { .. })),
+        "no repaired arguments may be sent, got {evs:?}"
+    );
+    assert!(matches!(evs[evs.len() - 2], StreamEvent::Error { .. }));
+    assert!(matches!(evs[evs.len() - 1], StreamEvent::MessageStop {}));
+}
+
+/// A call whose arguments all arrived is complete, so an error after it does
+/// not take it back.
+#[test]
+fn an_error_still_closes_a_call_whose_arguments_arrived_in_full() {
+    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    t.feed_event(&created_event());
+    t.feed_event(&function_call_added(0, "call_1", "get_weather"));
+    let _ = t.feed_event(&function_call_args_delta(0, r#"{"location":"Sydney"}"#));
+    let _ = t.feed_event(&function_call_args_done(0, r#"{"location":"Sydney"}"#));
+
+    let evs = t.emit_error("api_error", "upstream SSE error");
+
+    let stop = evs
         .iter()
         .position(|e| matches!(e, StreamEvent::ContentBlockStop { index: 0 }));
-    let error_idx = evs
+    let error = evs
         .iter()
         .position(|e| matches!(e, StreamEvent::Error { .. }));
     assert!(
-        stop_idx.is_some() && error_idx.is_some() && stop_idx.unwrap() < error_idx.unwrap(),
-        "content_block_stop must precede error, got {:?}",
-        evs
+        stop.is_some() && stop < error,
+        "the finished call closes before the error, got {evs:?}"
+    );
+}
+
+/// Only the unfinished call is left open: text and an unrelated finished call
+/// around it are closed as before.
+#[test]
+fn an_error_closes_open_text_but_not_the_unfinished_call() {
+    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    t.feed_event(&created_event());
+    t.feed_event(&message_item_added(0));
+    let _ = t.feed_event(&output_text_delta(0, "hello"));
+    // The call opens at index 1, after the text; the text is still open.
+    let _ = t.feed_event(&function_call_added(1, "call_1", "get_weather"));
+    let _ = t.feed_event(&function_call_args_delta(1, r#"{"loc"#));
+
+    let evs = t.emit_error("api_error", "boom");
+
+    let call_closed = evs
+        .iter()
+        .any(|e| matches!(e, StreamEvent::ContentBlockStop { index: 1 }));
+    assert!(
+        !call_closed,
+        "the unfinished call must not be closed, got {evs:?}"
     );
 }
 

@@ -31,9 +31,6 @@ fn upstream(status: u16) -> AppError {
 fn each_upstream_status_keeps_its_code_and_gets_its_anthropic_type() {
     for (status, kind) in [
         (400, "invalid_request_error"),
-        (401, "authentication_error"),
-        (403, "permission_error"),
-        (404, "not_found_error"),
         (413, "request_too_large"),
         (429, "rate_limit_error"),
         (500, "api_error"),
@@ -253,4 +250,82 @@ fn a_missing_model_is_a_404_not_found_error() {
     assert_eq!(body["error"]["type"], "not_found_error");
     assert_eq!(body["error"]["message"], "model with id \"nope\" not found");
     assert_eq!(err.into_response().status(), StatusCode::NOT_FOUND);
+}
+
+// ── an upstream 401/403/404 is not the client's to act on (J2) ──
+
+#[test]
+fn an_upstream_auth_or_missing_model_error_reaches_the_client_as_a_502() {
+    for status in [401, 403, 404] {
+        let err = upstream(status);
+        let body = err.anthropic_error_body();
+        assert_eq!(body["error"]["type"], "api_error", "{status}");
+        // The upstream's own answer is still in the message.
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("upstream returned {status}")),
+            "{status}"
+        );
+        assert_eq!(err.into_response().status(), StatusCode::BAD_GATEWAY);
+    }
+}
+
+#[test]
+fn an_in_stream_upstream_auth_error_is_an_api_error_too() {
+    let body = upstream(401).to_api_error_body();
+    assert_eq!(body.r#type, "api_error");
+}
+
+#[test]
+fn the_proxys_own_401_and_404_are_unchanged() {
+    assert_eq!(
+        AppError::Unauthorized.into_response().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        AppError::NotFound("no such model".into())
+            .into_response()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+// ── permanent failures say so, so the client stops retrying (J3) ──
+
+fn should_retry(err: AppError) -> Option<String> {
+    err.into_response()
+        .headers()
+        .get("x-should-retry")
+        .map(|v| v.to_str().unwrap().to_owned())
+}
+
+#[test]
+fn a_refused_credential_or_missing_model_tells_the_client_not_to_retry() {
+    for status in [401, 403, 404] {
+        assert_eq!(
+            should_retry(upstream(status)).as_deref(),
+            Some("false"),
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn a_spent_quota_tells_the_client_not_to_retry() {
+    let err = AppError::upstream(
+        StatusCode::TOO_MANY_REQUESTS,
+        r#"{"error":{"code":"insufficient_quota"}}"#.to_owned(),
+    );
+    assert_eq!(should_retry(err).as_deref(), Some("false"));
+}
+
+#[test]
+fn a_transient_failure_leaves_the_retry_decision_to_the_client() {
+    assert_eq!(should_retry(upstream(429)), None);
+    assert_eq!(should_retry(upstream(500)), None);
+    assert_eq!(should_retry(upstream(503)), None);
+    assert_eq!(should_retry(upstream(529)), None);
+    assert_eq!(should_retry(upstream(400)), None);
 }

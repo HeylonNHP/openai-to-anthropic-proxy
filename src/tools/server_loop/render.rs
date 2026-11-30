@@ -90,6 +90,8 @@ fn translate_final(
     signals: StopSignals,
 ) -> Message {
     let mut anth = translate::responses_to_anthropic(final_resp, &attempt.registry);
+    // The model the client asked for, not the upstream's.
+    anth.model.clone_from(&attempt.req.model);
     anth.stop_reason = if signals.refused {
         Some(StopReason::Refusal)
     } else {

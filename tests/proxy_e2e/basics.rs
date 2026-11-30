@@ -314,10 +314,15 @@ async fn upstream_error_returns_error_envelope() {
         .await
         .unwrap();
 
-    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    // The upstream's 401 is about the proxy's credentials, not the client's:
+    // Claude Code would read it as "run /login" and retry it. It is a 502, the
+    // upstream's answer stays in the message, and the client is told retrying
+    // cannot help.
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(res.headers()["x-should-retry"], "false");
     let body: serde_json::Value = res.json().await.unwrap();
     assert_eq!(body["type"], "error");
-    assert_eq!(body["error"]["type"], "authentication_error");
+    assert_eq!(body["error"]["type"], "api_error");
     assert!(
         body["error"]["message"]
             .as_str()
@@ -453,5 +458,43 @@ data: {"type":"response.completed","response":{"id":"resp_u","object":"response"
         ] {
             assert!(keys.contains_key(key), "stream={stream} {key}: {usage}");
         }
+    }
+}
+
+/// Claude Code treats a reply whose `model` is not the one it asked for as
+/// foreign and strips its signed thinking from the next request, so the proxy
+/// echoes the client's model, not the upstream's (J8).
+#[tokio::test]
+async fn the_reply_echoes_the_model_the_client_asked_for() {
+    for stream in [false, true] {
+        let (upstream_addr, upstream) = start_fake_upstream().await;
+        *upstream.canned.lock().await = Some(
+            r#"{
+                "id": "resp_ok", "object": "response", "created_at": 1,
+                "status": "completed", "model": "upstream-internal-name",
+                "output": [{"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "hello", "annotations": []}]}],
+                "usage": {"input_tokens":5,"output_tokens":7,"total_tokens":12}
+            }"#
+            .into(),
+        );
+        let proxy_addr = start_proxy(make_proxy_config(upstream_addr)).await;
+        let res = reqwest::Client::new()
+            .post(format!("http://{proxy_addr}/v1/messages"))
+            .header("content-type", "application/json")
+            .body(ReqBody::from(format!(
+                r#"{{"model":"claude-sonnet-5","max_tokens":16,"stream":{stream},
+                    "messages":[{{"role":"user","content":"hi"}}]}}"#
+            )))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let text = res.text().await.unwrap();
+        assert!(text.contains("claude-sonnet-5"), "stream={stream}: {text}");
+        assert!(
+            !text.contains("upstream-internal-name"),
+            "stream={stream}: {text}"
+        );
     }
 }

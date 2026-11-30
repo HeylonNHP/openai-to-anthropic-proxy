@@ -8,7 +8,8 @@
 //!
 //! ## State
 //!
-//! - `msg_id`, `model`: identity carried through to `message_start`.
+//! - `msg_id`, `model`: identity carried through to `message_start`. `model`
+//!   is the name the client asked for, never the upstream's.
 //! - `started`: whether we've emitted `message_start` yet.
 //! - `text_block`: whether we have an open text content block, plus its
 //!   Anthropic content index.
@@ -433,7 +434,7 @@ impl StreamTranslator {
                     events.push(self.build_message_start());
                     self.started = true;
                 }
-                self.finalize(&mut events);
+                self.finalize_after_error(&mut events);
                 events.push(StreamEvent::Error {
                     error: ApiErrorBody {
                         r#type: kind,
@@ -454,7 +455,7 @@ impl StreamTranslator {
                     events.push(self.build_message_start());
                     self.started = true;
                 }
-                self.finalize(&mut events);
+                self.finalize_after_error(&mut events);
                 events.push(StreamEvent::Error {
                     error: ApiErrorBody {
                         r#type: kind,
@@ -538,7 +539,7 @@ impl StreamTranslator {
         // content_block_stop). The `finalize` helper also marks the
         // translator as finished.
         if !self.finished {
-            self.finalize(&mut events);
+            self.finalize_after_error(&mut events);
         }
         events.push(StreamEvent::Error {
             error: ApiErrorBody {
@@ -572,9 +573,10 @@ impl StreamTranslator {
             // Translate to Anthropic-shaped `msg_...` id.
             self.msg_id = ensure_msg_prefix(&response.id);
         }
-        if !response.model.is_empty() {
-            self.model = response.model.clone();
-        }
+        // `self.model` is the model the client asked for, and stays so: Claude
+        // Code treats an assistant message whose `model` differs from the one
+        // it requested as foreign and strips its signed thinking from the next
+        // request. The upstream's own name is not echoed.
         if let Some(u) = &response.usage {
             self.capture_input_usage(u);
         }
@@ -657,7 +659,7 @@ impl StreamTranslator {
                 // tool calls / reasoning implies those are done.
                 // Close them in BTreeMap order so the indices stay
                 // contiguous.
-                self.close_open_tool_blocks(events);
+                self.close_open_tool_blocks(events, false);
                 self.close_open_thinking_blocks(events);
 
                 // NOTE: We deliberately do NOT scan the message's
@@ -752,7 +754,7 @@ impl StreamTranslator {
                 if let Some(text) = self.text_block.take() {
                     events.push(StreamEvent::ContentBlockStop { index: text.index });
                 }
-                self.close_open_tool_blocks(events);
+                self.close_open_tool_blocks(events, false);
                 self.close_open_thinking_blocks(events);
                 let index = self.allocate_index();
                 events.push(StreamEvent::ContentBlockStart {
@@ -837,7 +839,7 @@ impl StreamTranslator {
             // Dangling text delta with no open text block — the parent
             // Message item wasn't opened. Open one now so the client
             // sees the text.
-            self.close_open_tool_blocks(events);
+            self.close_open_tool_blocks(events, false);
             self.close_open_thinking_blocks(events);
             let index = self.allocate_index();
             self.text_block = Some(TextBlockState { index });
@@ -1015,7 +1017,10 @@ impl StreamTranslator {
         );
     }
 
-    fn close_open_tool_blocks(&mut self, events: &mut Vec<StreamEvent>) {
+    /// Close the open tool blocks. With `abandon_unfinished` a call whose
+    /// arguments never arrived in full is left open, with no input and no
+    /// `content_block_stop`: see [`Self::finalize_after_error`].
+    fn close_open_tool_blocks(&mut self, events: &mut Vec<StreamEvent>, abandon_unfinished: bool) {
         if self.tool_blocks.is_empty() {
             return;
         }
@@ -1026,6 +1031,14 @@ impl StreamTranslator {
         // deterministically.
         let ordered: Vec<u32> = self.tool_blocks.keys().cloned().collect();
         for output_index in ordered {
+            if abandon_unfinished
+                && self
+                    .tool_blocks
+                    .get(&output_index)
+                    .is_some_and(|state| !state.emitted)
+            {
+                continue;
+            }
             self.emit_repaired_args(events, output_index);
             if let Some(state) = self.tool_blocks.get(&output_index) {
                 events.push(StreamEvent::ContentBlockStop { index: state.index });
@@ -1062,10 +1075,29 @@ impl StreamTranslator {
     }
 
     fn finalize(&mut self, events: &mut Vec<StreamEvent>) {
+        self.finalize_blocks(events, false);
+    }
+
+    /// [`Self::finalize`] for a stream that is about to end in an `error`
+    /// event.
+    ///
+    /// A tool call whose arguments had not all arrived is NOT closed. Closing
+    /// it would send it with whatever was repaired out of the fragment, and
+    /// Claude Code keeps the partial reply of a stream that errors and runs
+    /// the calls that were closed: a call whose required parameters happened
+    /// to be complete would run on a guess. Anthropic's own streams do the
+    /// same when they fail mid-call: the block is left open and `error`
+    /// follows. Text and thinking blocks are closed as before, and a call
+    /// whose arguments did arrive in full is closed too.
+    fn finalize_after_error(&mut self, events: &mut Vec<StreamEvent>) {
+        self.finalize_blocks(events, true);
+    }
+
+    fn finalize_blocks(&mut self, events: &mut Vec<StreamEvent>, abandon_unfinished_calls: bool) {
         if let Some(text) = self.text_block.take() {
             events.push(StreamEvent::ContentBlockStop { index: text.index });
         }
-        self.close_open_tool_blocks(events);
+        self.close_open_tool_blocks(events, abandon_unfinished_calls);
         self.close_open_thinking_blocks(events);
         // Safety net: if the stream ends (e.g. a tool_use-only turn, or an
         // incomplete/failed response) before the message content that would
