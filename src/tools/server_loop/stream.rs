@@ -128,6 +128,7 @@ async fn run_turn(
 /// quiet.
 fn response(message: Message, rx: UnboundedReceiver<LoopEvent>) -> Response {
     let first = crate::early_start::placeholder_frame(&message);
+    log_sent_to_client(&first);
     crate::early_start::keep_alive_response(first, loop_events(rx))
 }
 
@@ -183,8 +184,36 @@ fn loop_events(rx: UnboundedReceiver<LoopEvent>) -> impl Stream<Item = Bytes> + 
                 }
             }
         };
-        Some((encode_sse_events(&events), state))
+        let bytes = encode_sse_events(&events);
+        log_sent_to_client(&bytes);
+        Some((bytes, state))
     })
+}
+
+/// The most SSE text one log line carries.
+const SENT_LOG_LIMIT: usize = 4_000;
+
+/// Log the SSE this chunk puts on the wire to the client, so that "did the
+/// client receive the search blocks?" can be answered from the log. Debug
+/// level; long chunks are cut at a character boundary.
+fn log_sent_to_client(bytes: &Bytes) {
+    tracing::debug!(
+        sse = %truncate_for_log(&String::from_utf8_lossy(bytes)),
+        "server-tool stream: sent to client"
+    );
+}
+
+/// `text` cut to [`SENT_LOG_LIMIT`] bytes at a character boundary, with a
+/// marker saying how much was dropped.
+fn truncate_for_log(text: &str) -> String {
+    if text.len() <= SENT_LOG_LIMIT {
+        return text.to_owned();
+    }
+    let mut end = SENT_LOG_LIMIT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… [+{} bytes]", &text[..end], text.len() - end)
 }
 
 /// What the [`loop_events`] unfold carries between chunks.

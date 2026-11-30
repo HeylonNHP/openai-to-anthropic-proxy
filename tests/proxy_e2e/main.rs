@@ -14,6 +14,7 @@
 
 mod advisor;
 mod basics;
+mod claude_code_reader;
 mod config;
 mod context_overflow;
 mod count_tokens;

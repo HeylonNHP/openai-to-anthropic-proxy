@@ -334,3 +334,17 @@ async fn live_events_are_sent_as_they_are_and_numbering_follows_them() {
         "numbering followed the live run: {blocks}"
     );
 }
+
+#[test]
+fn a_short_chunk_is_logged_whole() {
+    assert_eq!(truncate_for_log("event: ping"), "event: ping");
+}
+
+#[test]
+fn a_long_chunk_is_cut_at_a_character_boundary_and_says_so() {
+    // 'é' is two bytes, so the byte limit falls inside one.
+    let text = "é".repeat(SENT_LOG_LIMIT);
+    let cut = truncate_for_log(&text);
+    assert!(cut.contains("… [+"), "{cut}");
+    assert!(cut.len() < text.len());
+}
