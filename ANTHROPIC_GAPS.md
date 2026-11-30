@@ -88,9 +88,11 @@ so the proxy can only approximate it.
     is ignored when the choice is `none`.
   - Severity: low.
 
-- [ ] **A8. The `min_output_tokens` floor can exceed the client's `max_tokens`**
-  - Where: `src/proxy.rs:921-931` (the floor is applied to the outbound
-    request); `src/proxy.rs:1391-1397` (only `max_tokens == 0` is pre-warmed)
+- [ ] **A8. The `min_output_tokens` floor can exceed the client's `max_tokens`** (left open on purpose)
+  - Where: `src/proxy.rs:971-986` (the floor is applied to the outbound
+    request; the client's own cap is still `attempt.req.max_tokens`);
+    `src/proxy.rs:1635-1659` (`whole_message`, where only `max_tokens == 0`
+    is pre-warmed)
   - Problem: a client `max_tokens` of 1..15 is silently sent as 16 upstream,
     and the reply comes back unmodified — so `usage.output_tokens` can
     exceed the client's `max_tokens`, with `stop_reason: end_turn` when the
@@ -102,13 +104,47 @@ so the proxy can only approximate it.
     fallback, a `model_validation` probe, a quota probe), but every probe
     found reads only `usage.input_tokens` or the HTTP status — never the
     output. So this is an API-contract divergence and wasted generation
-    (up to 15 extra tokens per probe), not a Claude Code break.
-  - Note: `proxy.json-guide.md` already documents that "a probe may carry up
-    to 16 tokens instead of 1", so the behaviour is visible to the operator.
+    (up to 511 extra tokens per probe now the floor is 512), not a Claude Code break.
+  - Note: `proxy.json-guide.md` already documents that a probe may carry
+    more tokens than it asked for (now up to 512), so the behaviour is
+    visible to the operator.
   - Fix: inherent to an OpenAI-style upstream's floor. Optionally log the
     raise at `warn` when the client cap is 0 or 1 — the values Claude Code
     actually sends.
-  - Severity: low-medium.
+  - Why it is left open (2026-11-30): the obvious fix, cutting the reply back
+    to the client's `max_tokens`, can break Claude Code's auto-mode safety
+    check. The default floor is now 512 (it was 16) because that check asks
+    for 64 tokens and a reasoning upstream spends them on reasoning, so the
+    reply came back cut off and was read as "no usable answer". A cut-back
+    would bring that failure back. Read from the installed client's JS
+    (2.1.332):
+    - It reads only the text blocks of the reply, joined with no separator,
+      and ignores thinking blocks. Its verdict is a `<block>yes` or
+      `<block>no` tag in that text.
+    - It does read `stop_reason`. In the second stage (cap 8192) an "allow"
+      with `stop_reason: max_tokens` is turned into "no usable answer" and
+      the tool call is blocked. In the first stage (cap 64) a fast allow
+      needs the text to be exactly `<block>no` and the stop reason
+      `end_turn` or `stop_sequence`; anything else falls through to the
+      second stage, which is an extra upstream call.
+    - It does not check `usage.output_tokens` against `max_tokens`, so an
+      over-long count does no harm there.
+    So a cut-back fails two ways. If it counts the upstream's
+    `output_tokens`, which include reasoning, a reply with 500 reasoning
+    tokens and a short verdict is cut back to the reasoning and the verdict
+    is lost. And if it reports `max_tokens` after cutting, every second-stage
+    allow is blocked even when the verdict survived. The proxy also has no
+    tokenizer, so cutting text to an exact token count would be approximate.
+    The streaming translator does not know the client's cap either.
+  - If this is ever revisited: do not touch replies to a request whose cap
+    is 16 or more (the floor is not what changed it); only a client cap
+    below 16 could be handled, and those are the `max_tokens: 1` probes,
+    which read only the status or `usage.input_tokens`. Cutting must keep
+    text blocks whole, never report `max_tokens` for a reply that holds a
+    complete verdict, and be tested against the shapes above.
+  - Severity: low. The cost of leaving it is a reply longer than a
+    1-token probe asked for (up to 512 tokens now), which Claude Code
+    ignores.
 
 - [x] **A9. `max_tokens: 0` + `stream: true` is rejected — the rule is real**
   - Where: `src/proxy.rs` (the 400 in `handle_messages`)
