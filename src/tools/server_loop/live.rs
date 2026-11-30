@@ -16,12 +16,12 @@
 //!
 //! ## What the collected response holds
 //!
-//! The terminal event's own `output` is used when it has one. Many upstreams
-//! send it empty, and the loop needs more than the text: a reasoning item's
-//! `encrypted_content` and a call's arguments are what the next run is
-//! replayed from. So the items are also built up from `output_item.added`,
-//! the deltas, and `output_item.done` (the authoritative copy when it has
-//! content).
+//! The terminal event's own `output` is used when it has one, plus any call it
+//! leaves out. Many upstreams send it empty, and the loop needs more than the
+//! text: a reasoning item's `encrypted_content` and a call's arguments are
+//! what the next run is replayed from. So the items are also built up from
+//! `output_item.added`, the deltas, and `output_item.done` (the authoritative
+//! copy when it has content).
 //!
 //! ## However the run ends, its blocks are closed
 //!
@@ -30,10 +30,11 @@
 //! the error is returned, because a `content_block_start` with no
 //! `content_block_stop` breaks a client. What was already streamed stays.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::fmt::Display;
 
-use eventsource_stream::Event as SseEvent;
+use eventsource_stream::{Event as SseEvent, Eventsource};
 use futures_util::{Stream, StreamExt};
 
 use crate::error::AppError;
@@ -42,7 +43,7 @@ use crate::responses::{
     OutputContentPart, OutputItem, ReasoningSummaryText, ResponsesResponse, ResponsesStreamEvent,
 };
 use crate::stream::StreamTranslator;
-use crate::tools::server_loop::run::Emitter;
+use crate::tools::server_loop::run::{Emitter, StopSignals};
 
 /// What a run needs besides its events.
 pub(crate) struct RunContext<'a> {
@@ -57,7 +58,8 @@ pub(crate) struct RunContext<'a> {
 }
 
 /// Read one run's events, sending the client what they translate to as they
-/// arrive, and return the run as a response.
+/// arrive, and return the run as a response, with the stop signals its events
+/// carried.
 ///
 /// # Errors
 ///
@@ -67,7 +69,7 @@ pub(crate) async fn consume<S, E>(
     mut events: S,
     out: &mut Emitter<'_>,
     ctx: RunContext<'_>,
-) -> Result<ResponsesResponse, AppError>
+) -> Result<(ResponsesResponse, StopSignals), AppError>
 where
     S: Stream<Item = Result<SseEvent, E>> + Unpin,
     E: Display,
@@ -84,12 +86,42 @@ where
     // Close whatever is open, on success and failure alike.
     let closing = translator.close_blocks();
     out.send_live(closing, translator.next_index());
+    let signals = StopSignals {
+        refused: translator.refused(),
+        cut_short: translator.cut_short(),
+    };
     result.map(|mut resp| {
         if resp.output.is_empty() {
             resp.output = items.into_output();
+        } else {
+            items.add_missing_calls(&mut resp.output);
         }
-        resp
+        (resp, signals)
     })
+}
+
+/// Collect a complete SSE body into the response its events describe, for a
+/// reply that was asked for whole. Nothing is sent to the client.
+///
+/// # Errors
+///
+/// As [`consume`]: the stream reports a failure or has no terminal event.
+pub(crate) async fn collect(
+    body: bytes::Bytes,
+    model: String,
+    registry: ToolSchemaRegistry,
+) -> Result<ResponsesResponse, AppError> {
+    let events = futures_util::stream::iter([Ok::<_, Infallible>(body)]).eventsource();
+    let ctx = RunContext {
+        // Only names the discarded client events.
+        msg_id: String::new(),
+        model,
+        registry,
+        hidden: &[],
+    };
+    consume(events, &mut Emitter::new(None), ctx)
+        .await
+        .map(|(resp, _)| resp)
 }
 
 /// The event loop of [`consume`]: the terminal response, or why there is none.
@@ -178,6 +210,9 @@ where
 #[derive(Default)]
 struct Items {
     by_index: BTreeMap<u32, OutputItem>,
+    /// The indices announced by `output_item.added`, which is what opens a
+    /// call's block on the client.
+    added: BTreeSet<u32>,
 }
 
 impl Items {
@@ -185,6 +220,7 @@ impl Items {
         match event {
             ResponsesStreamEvent::OutputItemAdded { output_index, item } => {
                 self.by_index.insert(*output_index, item.clone());
+                self.added.insert(*output_index);
             }
             ResponsesStreamEvent::OutputItemDone { output_index, item } => {
                 match self.by_index.get_mut(output_index) {
@@ -257,6 +293,25 @@ impl Items {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Add the announced calls `output` leaves out. The client has been sent
+    /// them, or the loop has to serve them.
+    fn add_missing_calls(self, output: &mut Vec<OutputItem>) {
+        for (index, item) in self.by_index {
+            if !self.added.contains(&index) {
+                continue;
+            }
+            let OutputItem::FunctionCall { call_id, .. } = &item else {
+                continue;
+            };
+            let listed = output.iter().any(|have| {
+                matches!(have, OutputItem::FunctionCall { call_id: id, .. } if id == call_id)
+            });
+            if !listed {
+                output.push(item);
+            }
         }
     }
 

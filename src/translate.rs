@@ -358,7 +358,7 @@ pub fn anthropic_to_responses_with(
                 effort,
                 ..ReasoningConfig::default()
             }),
-        text: None,
+        text: crate::structured_output::text_config(req),
         temperature: req.temperature,
         top_p: req.top_p,
         max_output_tokens: Some(req.max_tokens),
@@ -2013,6 +2013,16 @@ fn tool_result_output(
                     }
                     continue;
                 }
+                // A tool search (Claude Code's ToolSearch) answers with the
+                // names of the tools it loaded and nothing else. The schemas
+                // arrive in `tools`; the names are the result, so say them
+                // rather than hand the model an empty output.
+                if block.get("type").and_then(Value::as_str) == Some("tool_reference")
+                    && let Some(name) = block.get("tool_name").and_then(Value::as_str)
+                {
+                    push_text(format!("Loaded tool: {name}"), &mut ordered);
+                    continue;
+                }
                 // Any other block with a string `text` contributes it,
                 // matching the previous behaviour (which kept text from
                 // blocks of any type).
@@ -2960,21 +2970,24 @@ pub fn reply_is_refusal(resp: &ResponsesResponse) -> bool {
 /// API emits when the model uses its built-in web search. A secondary
 /// signal is a `FunctionCall` whose name is `WebSearch` or `web_search`
 /// (the model sometimes invokes web search as a function tool instead
-/// of via the built-in). The tertiary signal — kept as a fallback — is
+/// of via the built-in; never when the client declared that tool itself).
+/// The tertiary signal — kept as a fallback — is
 /// `url_citation` annotations on `OutputText` parts, which is what the
 /// non-streaming response path populates once content is fully
 /// materialized.
 /// Whether a function call from the model is a web search made as a function
 /// (`WebSearch` or `web_search`) rather than through the built-in tool.
 ///
-/// A `web_search` the client declared as its own function tool is in the
-/// registry (only function tools with a schema are), and a call to it is an
-/// ordinary tool call, not a search the proxy should dress up as a server tool.
+/// A function tool the client declared itself is in the registry (only
+/// function tools with a schema are, never server tools), and a call to it is
+/// an ordinary tool call, not a search the proxy should dress up as a server
+/// tool. Claude Code's own `WebSearch` is one: the client runs it, and the
+/// search happens in a later request.
 pub fn is_web_search_function_call(
     name: &str,
     registry: &crate::repair::ToolSchemaRegistry,
 ) -> bool {
-    name == "WebSearch" || (name == "web_search" && registry.get(name).is_none())
+    matches!(name, "WebSearch" | "web_search") && registry.get(name).is_none()
 }
 
 fn extract_web_search_citations(

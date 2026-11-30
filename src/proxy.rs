@@ -14,7 +14,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use bytes::Bytes;
@@ -37,6 +37,27 @@ use crate::upstream_gate::GatedResponse;
 
 use eventsource_stream::Event as SseEvent;
 use eventsource_stream::EventStreamError;
+
+/// The HTTP client for every call to the upstream model.
+///
+/// It bounds only SILENCE: `request_timeout` without a byte, both before the
+/// reply starts and between its parts. A total limit would cut off a healthy
+/// streamed reply that is simply long. Every request that is not streamed sets
+/// its own total with `.timeout()`.
+pub fn upstream_client(request_timeout: Duration) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .read_timeout(request_timeout)
+        .build()
+}
+
+/// What limits one upstream request, on top of the client's silence bound.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Limit {
+    /// A streamed reply: no limit on how long it takes in all.
+    Stream,
+    /// A reply read whole: it must be complete within this.
+    Total(Duration),
+}
 
 /// Shared state passed to every handler.
 ///
@@ -423,7 +444,7 @@ async fn collect_model_rows(
         "{}/v1/models",
         state.config.upstream_base_url.trim_end_matches('/')
     );
-    let mut req = state.client.get(&url);
+    let mut req = state.client.get(&url).timeout(state.config.request_timeout);
     let api_key = state.config.upstream_api_key.clone();
     let key = if api_key.is_empty() {
         None
@@ -781,16 +802,16 @@ async fn handle_messages(
 /// One POST to the upstream with the shared headers. Extracted from the
 /// retry loop so the hidden validation-retry path can reuse it.
 ///
-/// `timeout` is optional and overrides the client-level `request_timeout`
-/// for THIS request only (reqwest documents that behaviour). The advisor's
-/// own consultation uses it to keep a hung reviewer model from stalling the
-/// whole turn; ordinary executor calls pass `None`.
+/// `limit` must match the body: [`Limit::Stream`] only for a request that
+/// asks for a stream. A buffered call passes its total, normally
+/// `request_timeout`; the advisor and web search compaction may pass less, to
+/// keep a hung side call from stalling the whole turn.
 pub(crate) async fn send_upstream_once<B: serde::Serialize + Sync + ?Sized>(
     state: &AppState,
     url: &str,
     headers: &HeaderMap,
     outbound: &B,
-    timeout: Option<Duration>,
+    limit: Limit,
 ) -> Result<GatedResponse, AppError> {
     let mut upstream_req = state
         .client
@@ -798,7 +819,7 @@ pub(crate) async fn send_upstream_once<B: serde::Serialize + Sync + ?Sized>(
         .header(header::CONTENT_TYPE, "application/json")
         .bearer_auth(&state.config.upstream_api_key)
         .json(outbound);
-    if let Some(timeout) = timeout {
+    if let Limit::Total(timeout) = limit {
         upstream_req = upstream_req.timeout(timeout);
     }
 
@@ -814,17 +835,46 @@ pub(crate) async fn send_upstream_once<B: serde::Serialize + Sync + ?Sized>(
     state.gate.send(upstream_req).await.map_err(AppError::from)
 }
 
+/// Whether the upstream says its reply is a stream: `None` when its
+/// `Content-Type` is neither SSE nor JSON, and the request is trusted.
+fn declares_stream(resp: &GatedResponse) -> Option<bool> {
+    let value = resp.headers().get(header::CONTENT_TYPE)?.to_str().ok()?;
+    let value = value.to_ascii_lowercase();
+    if value.contains("text/event-stream") {
+        Some(true)
+    } else {
+        value.contains("application/json").then_some(false)
+    }
+}
+
+/// Whether a body that has been read is a stream. The body decides, since
+/// upstreams mislabel it both ways; `declared` settles one that shows neither.
+fn is_stream_body(body: &[u8], declared: Option<bool>) -> bool {
+    let body = body.trim_ascii_start();
+    if body.starts_with(b"{") {
+        return false;
+    }
+    // `:` opens an SSE comment, which some gateways send first.
+    let opens_sse = [&b"event:"[..], b"data:", b"id:", b":"]
+        .iter()
+        .any(|start| body.starts_with(start));
+    opens_sse || declared == Some(true)
+}
+
 /// Read and parse a non-streaming upstream body. Extracted so the
 /// hidden validation-retry loop can re-read a fresh response.
 pub(crate) async fn parse_upstream_body(
     resp: GatedResponse,
 ) -> Result<responses::ResponsesResponse, AppError> {
-    let bytes = resp.bytes().await?;
+    parse_body(&resp.bytes().await?)
+}
+
+fn parse_body(bytes: &[u8]) -> Result<responses::ResponsesResponse, AppError> {
     tracing::debug!(
-        raw_body = %String::from_utf8_lossy(&bytes),
+        raw_body = %String::from_utf8_lossy(bytes),
         "raw upstream response (non-streaming)"
     );
-    serde_json::from_slice(&bytes).map_err(|e| {
+    serde_json::from_slice(bytes).map_err(|e| {
         AppError::upstream(
             StatusCode::BAD_GATEWAY,
             format!("upstream returned non-JSON body: {e}"),
@@ -868,9 +918,10 @@ pub(crate) struct Attempt {
     baseline_input_len: usize,
 }
 
-/// The successful upstream response, split on `outbound.stream`.
-/// `Streaming` owns the RAW upstream response so the caller can still
-/// consume `.bytes_stream()`; `Buffered` carries the parsed JSON body.
+/// The successful upstream response. `Streaming` is a stream that was asked
+/// for and arrived: it owns the RAW upstream response so the caller can still
+/// consume `.bytes_stream()`. `Buffered` is a whole reply: one asked for, or
+/// one the upstream sent although a stream was asked for.
 pub(crate) enum Outcome {
     Streaming(GatedResponse),
     Buffered(responses::ResponsesResponse),
@@ -1010,6 +1061,38 @@ impl Attempt {
         upstream_url(&self.state.config)
     }
 
+    /// Send `outbound` once, limited as its `stream` flag calls for.
+    async fn send_once(&self, url: &str) -> Result<GatedResponse, AppError> {
+        let limit = if self.outbound.stream {
+            Limit::Stream
+        } else {
+            Limit::Total(self.state.config.request_timeout)
+        };
+        send_upstream_once(&self.state, url, &self.headers, &self.outbound, limit).await
+    }
+
+    /// The whole reply in `resp`. An upstream that streams one anyway has
+    /// its events collected into the response they describe.
+    async fn read_whole(
+        &self,
+        resp: GatedResponse,
+    ) -> Result<responses::ResponsesResponse, AppError> {
+        let declared = declares_stream(&resp);
+        // Read to the end first, so a broken or overdue body fails as it
+        // would for any other buffered reply.
+        let bytes = resp.bytes().await?;
+        if !is_stream_body(&bytes, declared) {
+            return parse_body(&bytes);
+        }
+        tracing::warn!("the upstream streamed a reply that is being read whole");
+        crate::tools::server_loop::live::collect(
+            bytes,
+            self.outbound.model.clone(),
+            self.registry.clone(),
+        )
+        .await
+    }
+
     /// Send repeatedly until the upstream answers with a success status.
     /// Owns the `capabilities.apply_known` before the first send and after
     /// a fallback re-translation, the parameter-strip retry (bounded by
@@ -1029,8 +1112,7 @@ impl Attempt {
             );
         }
         loop {
-            let resp =
-                send_upstream_once(&self.state, url, &self.headers, &self.outbound, None).await?;
+            let resp = self.send_once(url).await?;
             let status = resp.status();
             if status.is_success() {
                 break Ok(resp);
@@ -1098,6 +1180,23 @@ impl Attempt {
                 continue;
             }
 
+            // An upstream without structured outputs: say so in the words the
+            // client acts on. Not retried here, since the caller relies on
+            // the format, and not a reason to change model.
+            if !overflow
+                && self
+                    .outbound
+                    .text
+                    .as_ref()
+                    .is_some_and(|t| t.format.is_some())
+                && let Some(message) = capabilities::rejected_output_format(status, &body)
+            {
+                return Err(AppError::upstream(
+                    StatusCode::BAD_REQUEST,
+                    crate::structured_output::refusal_message(&message),
+                )
+                .with_retry_after(retry_after));
+            }
             // Decide whether to retry with the default model. The retry
             // happens before any response bytes are written to the client
             // (streaming or not), so it is safe for both paths. Only one
@@ -1218,10 +1317,13 @@ impl Attempt {
         debug_assert!(status.is_success(), "loop above only breaks on success");
 
         if self.outbound.stream {
-            return Ok(Outcome::Streaming(upstream_resp));
+            if declares_stream(&upstream_resp) != Some(false) {
+                return Ok(Outcome::Streaming(upstream_resp));
+            }
+            tracing::warn!("the upstream answered a streamed request with a whole reply");
         }
 
-        let mut upstream_resp_body = parse_upstream_body(upstream_resp).await?;
+        let mut upstream_resp_body = self.read_whole(upstream_resp).await?;
 
         // A `200` whose body says `status: "failed"` is a failure, not a
         // message. Anthropic would have answered with an error status that its
@@ -1266,14 +1368,13 @@ impl Attempt {
                 &upstream_resp_body,
                 &violations,
             );
-            let resp =
-                send_upstream_once(&self.state, url, &self.headers, &self.outbound, None).await?;
+            let resp = self.send_once(url).await?;
             if !resp.status().is_success() {
                 // Upstream error on the retry: keep the original
                 // (already-successful) response body for error mapping.
                 break;
             }
-            let retried = parse_upstream_body(resp).await?;
+            let retried = self.read_whole(resp).await?;
             if retried.status == "failed" {
                 // Same rule as an HTTP error on the retry: keep the original
                 // (already-successful) response body.
@@ -1368,7 +1469,9 @@ impl Attempt {
             Ok(Some(Ok((attempt, Outcome::Streaming(resp))))) => {
                 render_streaming(attempt, resp, false)
             }
-            Ok(Some(Ok((attempt, Outcome::Buffered(body))))) => render_json(&attempt, body),
+            Ok(Some(Ok((attempt, Outcome::Buffered(body))))) => {
+                render_whole_as_stream(&attempt, &body)
+            }
             Ok(Some(Err(err))) => Err(err),
             Ok(None) => Err(AppError::Internal(
                 "the upstream task ended without a result".to_owned(),
@@ -1398,17 +1501,15 @@ fn render_streaming(
     upstream_resp: GatedResponse,
     placeholder_sent: bool,
 ) -> Result<Response, AppError> {
-    let content_type = upstream_resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .cloned()
-        .unwrap_or_else(|| HeaderValue::from_static("text/event-stream"));
     let translator_stream = build_translator(attempt, upstream_resp, placeholder_sent);
+    sse_response(Body::from_stream(translator_stream))
+}
 
-    let body = Body::from_stream(translator_stream);
+/// A `200` carrying `body` as the client's event stream.
+fn sse_response(body: Body) -> Result<Response, AppError> {
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_TYPE, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-cache")
         .body(body)
         .map_err(|e| AppError::Internal(format!("build streaming response: {e}")))
@@ -1476,16 +1577,10 @@ fn splice_source(
                         .map(|chunk| chunk.unwrap_or_default()),
                 ) as Pin<Box<dyn Stream<Item = Bytes> + Send>>
             }
-            Some(Ok((_, Outcome::Buffered(body)))) => {
-                // `execute` answers `Buffered` only when `outbound.stream`
-                // is off, and `run_streaming` only runs when it is on.
-                tracing::warn!(
-                    model = %body.model,
-                    "the upstream answered a streaming request with a whole body"
-                );
-                error_frame_stream(&AppError::Internal(
-                    "upstream answered a streaming request with a whole body".to_owned(),
-                ))
+            Some(Ok((attempt, Outcome::Buffered(body)))) => {
+                // The placeholder was this message's `message_start`.
+                let events = whole_reply_events(&attempt, &body).split_off(1);
+                Box::pin(futures_util::stream::iter([encode_sse_events(&events)]))
             }
             Some(Err(err)) => error_frame_stream(&err),
             None => error_frame_stream(&AppError::Internal(
@@ -1514,12 +1609,39 @@ fn render_json(
     attempt: &Attempt,
     upstream_resp_body: responses::ResponsesResponse,
 ) -> Result<Response, AppError> {
-    let mut anth = translate::responses_to_anthropic(&upstream_resp_body, &attempt.registry);
+    Ok(Json(whole_message(attempt, &upstream_resp_body)).into_response())
+}
+
+/// A whole upstream reply for a client that asked for a stream: the same
+/// message as `render_json`'s, sent as its events.
+fn render_whole_as_stream(
+    attempt: &Attempt,
+    upstream_resp_body: &responses::ResponsesResponse,
+) -> Result<Response, AppError> {
+    let events = whole_reply_events(attempt, upstream_resp_body);
+    sse_response(Body::from(encode_sse_events(&events)))
+}
+
+/// The events of a whole reply, `message_start` first.
+fn whole_reply_events(
+    attempt: &Attempt,
+    upstream_resp_body: &responses::ResponsesResponse,
+) -> Vec<StreamEvent> {
+    crate::tools::advisor::sse::message_to_events(whole_message(attempt, upstream_resp_body))
+}
+
+/// The Anthropic message for a whole upstream reply. Records its stats, so it
+/// is built once per reply.
+fn whole_message(
+    attempt: &Attempt,
+    upstream_resp_body: &responses::ResponsesResponse,
+) -> crate::anthropic::Message {
+    let mut anth = translate::responses_to_anthropic(upstream_resp_body, &attempt.registry);
     if attempt.req.max_tokens == 0 {
         into_prewarm_reply(&mut anth);
     }
-    record_json_stats(attempt, &upstream_resp_body);
-    Ok(Json(anth).into_response())
+    record_json_stats(attempt, upstream_resp_body);
+    anth
 }
 
 /// Turn a normal reply into Anthropic's answer to `max_tokens: 0`: no content,
@@ -1708,15 +1830,18 @@ where
     /// Output sink for the response log line. Cloned cheaply (Arc inside).
     sink: crate::tui::OutputSink,
     /// Keep-alive timer: it fires when the client has heard nothing for
-    /// [`PING_INTERVAL`], and a `ping` goes out. It is `None` until the
-    /// message starts — the timer is created then, so building the
-    /// stream needs no runtime. Once it exists it is polled on every
+    /// [`PING_INTERVAL`]. A `ping` goes out then, or, if nothing at all
+    /// has been sent, the `message_start`. It is created on the first
+    /// pass, so building the stream needs no runtime, and polled on every
     /// pass, so its waker is always registered and the timer can be
     /// restarted safely.
     ping_timer: Option<Pin<Box<tokio::time::Sleep>>>,
     /// Whether `message_start` has gone out. A `ping` before it would
     /// break the event order, so the keep-alive waits for it.
     message_started: bool,
+    /// Whether anything has gone out. Content sent without a
+    /// `message_start` leaves it too late to open the message.
+    sent_any: bool,
     /// True when the early-start placeholder already went out: the
     /// response body is then wrapped in `early_start::keep_alive_stream`,
     /// which owns the pings, so this translator must never start its own
@@ -1759,6 +1884,7 @@ where
             sink: config.sink,
             ping_timer: None,
             message_started: false,
+            sent_any: false,
             external_keepalive: config.placeholder_sent,
         }
     }
@@ -1803,11 +1929,11 @@ where
 
     /// Record that `events` went to the client.
     ///
-    /// The keep-alive restarts on every byte the client hears, and it
-    /// starts for good once `message_start` has been sent. When the body
-    /// already pings externally (early-start placeholder), no timer is
-    /// ever created here.
+    /// The keep-alive restarts on every byte the client hears. When the
+    /// body already pings externally (early-start placeholder), no timer
+    /// is ever created here.
     fn note_sent(&mut self, events: &[StreamEvent]) {
+        self.sent_any = true;
         if events
             .iter()
             .any(|event| matches!(event, StreamEvent::MessageStart { .. }))
@@ -1868,6 +1994,10 @@ where
                     Poll::Ready(Some(_)) => continue,
                     _ => return Poll::Ready(None),
                 }
+            }
+            // The silence before the first event counts too.
+            if this.ping_timer.is_none() && !this.external_keepalive {
+                this.restart_ping();
             }
             // Poll the keep-alive on every pass. That registers its
             // waker, so the task wakes when the timer expires, and it
@@ -1999,14 +2129,27 @@ where
                 }
                 Poll::Pending => {
                     // The upstream is quiet. If the keep-alive has
-                    // expired and the message has started, send a `ping`
-                    // so the client knows the connection is alive.
-                    if ping_due && this.message_started {
-                        this.restart_ping();
-                        let events = [StreamEvent::Ping {}];
-                        return Poll::Ready(Some(Ok(encode_sse_events(&events))));
+                    // expired, send something so the client knows the
+                    // connection is alive: a `ping` in an open message,
+                    // else the `message_start` that opens one.
+                    if !ping_due {
+                        return Poll::Pending;
                     }
-                    return Poll::Pending;
+                    let event = if this.message_started {
+                        Some(StreamEvent::Ping {})
+                    } else if this.sent_any {
+                        None
+                    } else {
+                        this.translator
+                            .as_mut()
+                            .and_then(StreamTranslator::start_message)
+                    };
+                    let Some(event) = event else {
+                        return Poll::Pending;
+                    };
+                    let events = [event];
+                    this.note_sent(&events);
+                    return Poll::Ready(Some(Ok(encode_sse_events(&events))));
                 }
             }
         }

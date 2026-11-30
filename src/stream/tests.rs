@@ -1255,25 +1255,39 @@ fn web_search_function_call_emits_blocks_then_tool_use() {
     }
 }
 
-/// A `web_search` the client declared as its own function tool is in the
-/// registry, and a call to it is an ordinary `tool_use`: no `server_tool_use`
-/// block, no search count.
+/// A `WebSearch` or `web_search` the client declared as its own function tool is
+/// in the registry, and a call to it is an ordinary `tool_use`: no
+/// `server_tool_use` block, no search count. Claude Code's `WebSearch` is one.
 #[test]
 fn a_client_web_search_function_call_does_not_emit_search_blocks() {
-    let mut registry = crate::repair::ToolSchemaRegistry::new();
-    registry.insert("web_search".into(), serde_json::json!({"type": "object"}));
-    let mut t = StreamTranslator::new(msg_id(), model(), registry);
-    t.feed_event(&created_event());
+    for name in ["WebSearch", "web_search"] {
+        let mut registry = crate::repair::ToolSchemaRegistry::new();
+        registry.insert(name.into(), serde_json::json!({"type": "object"}));
+        let mut t = StreamTranslator::new(msg_id(), model(), registry);
+        t.feed_event(&created_event());
 
-    let evs = t.feed_event(&function_call_added(0, "call_1", "web_search"));
-    assert_eq!(evs.len(), 1, "only the tool_use start: {evs:?}");
-    assert!(matches!(
-        &evs[0],
-        StreamEvent::ContentBlockStart {
-            content_block: ContentBlockKind::ToolUse { name, .. },
-            ..
-        } if name == "web_search"
-    ));
+        let evs = t.feed_event(&function_call_added(0, "call_1", name));
+        assert_eq!(evs.len(), 1, "only the tool_use start: {evs:?}");
+        assert!(matches!(
+            &evs[0],
+            StreamEvent::ContentBlockStart {
+                content_block: ContentBlockKind::ToolUse { name: sent, .. },
+                ..
+            } if sent == name
+        ));
+
+        let _ = t.feed_event(&completed_event("completed"));
+        match &t.finish()[0] {
+            StreamEvent::MessageDelta { usage, .. } => assert!(
+                usage
+                    .as_ref()
+                    .and_then(|u| u.server_tool_use.as_ref())
+                    .is_none(),
+                "no search is counted for {name}"
+            ),
+            other => panic!("expected message_delta, got {other:?}"),
+        }
+    }
 }
 
 /// A non-web-search function call (e.g. `get_weather`) must NOT emit
@@ -1475,4 +1489,98 @@ fn a_truncated_call_from_a_completed_stream_still_reports_max_tokens() {
         }
     }
     assert!(saw_max_tokens, "expected stop_reason max_tokens");
+}
+
+/// A call the client was sent counts even when the terminal `output` leaves it
+/// out. An `incomplete` reply still keeps its own reason.
+#[test]
+fn a_streamed_call_missing_from_the_terminal_output_still_ends_tool_use() {
+    let text = OutputItem::Message {
+        id: Some("msg_0".into()),
+        status: Some("completed".into()),
+        role: "assistant".into(),
+        content: vec![OutputContentPart::OutputText {
+            text: "ok".into(),
+            annotations: Vec::new(),
+        }],
+    };
+    for (terminal, expected) in [
+        (completed_event("completed"), StopReason::ToolUse),
+        (
+            completed_event_with_output("completed", vec![text]),
+            StopReason::ToolUse,
+        ),
+        (incomplete_event("max_output_tokens"), StopReason::MaxTokens),
+    ] {
+        let mut t =
+            StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+        t.feed_event(&created_event());
+        t.feed_event(&function_call_added(0, "call_1", "get_weather"));
+        t.feed_event(&function_call_args_done(0, "{}"));
+        t.feed_event(&terminal);
+        let closing = t.finish();
+        let StreamEvent::MessageDelta { delta, .. } = &closing[0] else {
+            panic!("expected message_delta");
+        };
+        assert_eq!(delta.stop_reason, Some(expected), "{terminal:?}");
+    }
+}
+
+/// An explicit zero in `message_delta` can overwrite a client's count, so a
+/// terminal event that says nothing about the cache keeps what was reported
+/// earlier.
+#[test]
+fn cache_counts_reported_early_survive_a_silent_terminal_event() {
+    let mut created = base_response("in_progress");
+    created.usage = Some(ResponsesUsage {
+        input_tokens: 10,
+        output_tokens: 0,
+        total_tokens: 10,
+        input_tokens_details: Some(InputTokensDetails {
+            cached_tokens: 6,
+            cache_write_tokens: 1,
+        }),
+        output_tokens_details: None,
+    });
+    let mut no_usage = base_response("completed");
+    no_usage.usage = None;
+    // `base_response` has usage but no `input_tokens_details`.
+    let no_details = base_response("completed");
+
+    for terminal in [Some(no_usage), Some(no_details), None] {
+        let mut t =
+            StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+        t.feed_event(&ResponsesStreamEvent::Created {
+            response: created.clone(),
+        });
+        let label = format!("{terminal:?}");
+        if let Some(response) = terminal {
+            t.feed_event(&ResponsesStreamEvent::Completed { response });
+        }
+        let closing = t.finish();
+        let StreamEvent::MessageDelta { usage, .. } = &closing[0] else {
+            panic!("expected message_delta");
+        };
+        let usage = usage.as_ref().expect("usage");
+        assert_eq!(usage.cache_read_input_tokens, 6, "{label}");
+        assert_eq!(usage.cache_creation_input_tokens, 1, "{label}");
+        assert!(usage.input_tokens <= 3, "{label}: {}", usage.input_tokens);
+    }
+}
+
+#[test]
+fn a_message_opened_early_is_not_opened_again() {
+    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    assert!(matches!(
+        t.start_message(),
+        Some(StreamEvent::MessageStart { .. })
+    ));
+    assert!(t.start_message().is_none());
+    let rest = t.finish();
+    assert!(
+        !rest
+            .iter()
+            .any(|e| matches!(e, StreamEvent::MessageStart { .. })),
+        "{rest:?}"
+    );
 }

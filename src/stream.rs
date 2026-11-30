@@ -69,6 +69,9 @@ pub struct StreamTranslator {
     stop_reason: Option<StopReason>,
     /// A tool call's arguments were cut short by the output cap.
     truncated_tool_call: bool,
+    /// A client tool_use block was opened. The terminal `output` may leave the
+    /// call out, and `tool_blocks` is emptied as blocks close.
+    sent_tool_use: bool,
     /// The upstream refused to answer. Seen as a `refusal` event on the
     /// wire, which the terminal response does not always repeat.
     refused: bool,
@@ -178,6 +181,7 @@ impl StreamTranslator {
             next_index: 0,
             stop_reason: None,
             truncated_tool_call: false,
+            sent_tool_use: false,
             refused: false,
             refusal_marked: BTreeSet::new(),
             usage: None,
@@ -235,6 +239,29 @@ impl StreamTranslator {
     /// one per message, and so the closing events reuse the placeholder's.
     pub fn mark_message_start_sent(&mut self) {
         self.started = true;
+    }
+
+    /// Open the message now, before the upstream has said anything, so that
+    /// a quiet start can be kept alive. `None` if it is already open.
+    pub fn start_message(&mut self) -> Option<StreamEvent> {
+        if self.started {
+            return None;
+        }
+        self.started = true;
+        Some(self.build_message_start())
+    }
+
+    /// Whether a refusal has been seen on the wire.
+    #[must_use]
+    pub const fn refused(&self) -> bool {
+        self.refused
+    }
+
+    /// Whether a client tool call's arguments were cut short. Known once the
+    /// call's block is closed.
+    #[must_use]
+    pub const fn cut_short(&self) -> bool {
+        self.truncated_tool_call
     }
 
     /// Close every open content block and stop, without the closing
@@ -465,8 +492,8 @@ impl StreamTranslator {
             Some(AnthropicUsage {
                 input_tokens: 0,
                 output_tokens: 0,
-                cache_creation_input_tokens: 0,
-                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: self.cache_creation_input_tokens,
+                cache_read_input_tokens: self.cache_read_input_tokens,
                 cache_creation_input_tokens_5m: 0,
                 cache_creation_input_tokens_1h: 0,
                 thinking_tokens: 0,
@@ -549,17 +576,20 @@ impl StreamTranslator {
             self.model = response.model.clone();
         }
         if let Some(u) = &response.usage {
-            self.input_tokens = u.input_tokens;
-            self.cache_read_input_tokens = u
-                .input_tokens_details
-                .as_ref()
-                .map_or(0, |d| d.cached_tokens);
-            self.cache_creation_input_tokens = u
-                .input_tokens_details
-                .as_ref()
-                .map_or(0, |d| d.cache_write_tokens);
-            self.input_usage_seen = true;
+            self.capture_input_usage(u);
         }
+    }
+
+    /// Record a snapshot's input counts. A snapshot with no cache details says
+    /// nothing about the cache, so earlier counts stand: the closing delta
+    /// sends them explicitly, and a zero there can overwrite the client's.
+    fn capture_input_usage(&mut self, usage: &crate::responses::ResponsesUsage) {
+        self.input_tokens = usage.input_tokens;
+        if let Some(details) = &usage.input_tokens_details {
+            self.cache_read_input_tokens = details.cached_tokens;
+            self.cache_creation_input_tokens = details.cache_write_tokens;
+        }
+        self.input_usage_seen = true;
     }
 
     fn build_message_start(&self) -> StreamEvent {
@@ -675,7 +705,8 @@ impl StreamTranslator {
             OutputItem::FunctionCall { call_id, name, .. } => {
                 // The model may invoke web search as a function tool
                 // (name == "WebSearch" or "web_search") instead of via
-                // a `web_search_call` output item. Detect that here and
+                // a `web_search_call` output item. (A tool of that name
+                // the client declared itself is not one.) Detect that here and
                 // emit the `server_tool_use` block FIRST, then fall
                 // through to the normal tool_use handling. The matching
                 // `web_search_tool_result` block is emitted later when
@@ -696,6 +727,7 @@ impl StreamTranslator {
                 self.close_open_thinking_blocks(events);
                 // Allocate a fresh Anthropic index for this tool.
                 let index = self.allocate_index();
+                self.sent_tool_use = true;
                 events.push(StreamEvent::ContentBlockStart {
                     index,
                     content_block: ContentBlockKind::ToolUse {
@@ -938,19 +970,19 @@ impl StreamTranslator {
     fn capture_terminal(&mut self, events: &mut Vec<StreamEvent>, response: &ResponsesResponse) {
         // Capture usage first so `finish()` includes it in message_delta.
         // The terminal snapshot is authoritative: created/in-progress
-        // snapshots may omit usage or contain only provisional counts.
+        // snapshots may omit usage or contain only provisional counts. Cache
+        // counts it does not report stand (`capture_input_usage`).
         if let Some(usage) = &response.usage {
-            self.input_tokens = usage.input_tokens;
-            self.cache_read_input_tokens = usage
-                .input_tokens_details
-                .as_ref()
-                .map_or(0, |d| d.cached_tokens);
-            self.cache_creation_input_tokens = usage
-                .input_tokens_details
-                .as_ref()
-                .map_or(0, |d| d.cache_write_tokens);
-            self.input_usage_seen = true;
+            self.capture_input_usage(usage);
             let mut u = map_usage(usage);
+            // The counts as last reported, which this snapshot may not repeat.
+            u.cache_read_input_tokens = self.cache_read_input_tokens;
+            u.cache_creation_input_tokens = self.cache_creation_input_tokens;
+            u.input_tokens = crate::responses::net_input_tokens(
+                usage.input_tokens,
+                self.cache_read_input_tokens,
+                self.cache_creation_input_tokens,
+            );
             if self.web_search_count > 0 {
                 u.server_tool_use = Some(ServerToolUseUsage {
                     web_search_requests: self.web_search_count,
@@ -960,10 +992,11 @@ impl StreamTranslator {
             self.usage = Some(u);
         }
         // Map the response's status to a stop reason.
-        let has_tool_use = response
-            .output
-            .iter()
-            .any(|i| matches!(i, OutputItem::FunctionCall { .. }));
+        let has_tool_use = self.sent_tool_use
+            || response
+                .output
+                .iter()
+                .any(|i| matches!(i, OutputItem::FunctionCall { .. }));
         // A refusal seen on the wire counts even when the terminal
         // response does not repeat it.
         let refused = self.refused || crate::translate::reply_is_refusal(response);

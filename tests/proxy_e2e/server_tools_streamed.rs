@@ -5,118 +5,6 @@ use crate::harness::*;
 
 // ── Streamed executor runs ──
 
-/// One Responses SSE stream: `events` are `(type, payload fields)`; the
-/// `response.created` / `response.completed` envelope is added around them.
-/// The terminal event's `output` is empty, as many upstreams send it.
-fn sse_run(id: &str, events: &[(&str, serde_json::Value)], status: &str) -> String {
-    let envelope = |status: &str| {
-        serde_json::json!({
-            "id": id, "object": "response", "created_at": 1, "status": status,
-            "model": "gpt-4o-mini", "output": [],
-            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
-        })
-    };
-    let mut all = vec![(
-        "response.created",
-        serde_json::json!({"response": envelope("in_progress")}),
-    )];
-    all.extend(events.iter().cloned());
-    if status != "none" {
-        let terminal = if status == "completed" {
-            "response.completed"
-        } else {
-            "response.failed"
-        };
-        all.push((terminal, serde_json::json!({"response": envelope(status)})));
-    }
-    all.iter()
-        .map(|(kind, payload)| {
-            let mut data = payload.clone();
-            data["type"] = serde_json::json!(kind);
-            format!("event: {kind}\ndata: {data}\n\n")
-        })
-        .collect()
-}
-
-/// The events of an assistant text message at `output_index`.
-fn sse_text(output_index: u32, text: &str) -> Vec<(&'static str, serde_json::Value)> {
-    let item = |content: serde_json::Value, status: &str| {
-        serde_json::json!({
-            "type": "message", "id": format!("msg_{output_index}"),
-            "role": "assistant", "status": status, "content": content,
-        })
-    };
-    vec![
-        (
-            "response.output_item.added",
-            serde_json::json!({"output_index": output_index, "item": item(serde_json::json!([]), "in_progress")}),
-        ),
-        (
-            "response.output_text.delta",
-            serde_json::json!({
-                "item_id": format!("msg_{output_index}"), "output_index": output_index,
-                "content_index": 0, "delta": text,
-            }),
-        ),
-        (
-            "response.output_item.done",
-            serde_json::json!({
-                "output_index": output_index,
-                "item": item(serde_json::json!([{"type": "output_text", "text": text, "annotations": []}]), "completed"),
-            }),
-        ),
-    ]
-}
-
-/// The events of a function call at `output_index`.
-fn sse_call(
-    output_index: u32,
-    name: &str,
-    call_id: &str,
-    args: &serde_json::Value,
-) -> Vec<(&'static str, serde_json::Value)> {
-    let args = args.to_string();
-    let item = |arguments: &str| {
-        serde_json::json!({
-            "type": "function_call", "id": format!("fc_{output_index}"),
-            "call_id": call_id, "name": name, "arguments": arguments,
-        })
-    };
-    vec![
-        (
-            "response.output_item.added",
-            serde_json::json!({"output_index": output_index, "item": item("")}),
-        ),
-        (
-            "response.function_call_arguments.delta",
-            serde_json::json!({
-                "item_id": format!("fc_{output_index}"), "output_index": output_index, "delta": args,
-            }),
-        ),
-        (
-            "response.function_call_arguments.done",
-            serde_json::json!({
-                "item_id": format!("fc_{output_index}"), "output_index": output_index, "arguments": args,
-            }),
-        ),
-        (
-            "response.output_item.done",
-            serde_json::json!({"output_index": output_index, "item": item(&args)}),
-        ),
-    ]
-}
-
-/// The Anthropic events of an SSE response body: `(type, payload)`.
-fn anthropic_events(text: &str) -> Vec<(String, serde_json::Value)> {
-    text.split("\n\n")
-        .filter_map(|chunk| {
-            let data = chunk.lines().find_map(|l| l.strip_prefix("data: "))?;
-            let v: serde_json::Value = serde_json::from_str(data).unwrap();
-            Some((v["type"].as_str().unwrap().to_owned(), v))
-        })
-        .collect()
-}
-
 /// Every content block is opened once, at the next index, and closed before
 /// the message ends; returns the number of blocks.
 fn assert_well_formed_blocks(events: &[(String, serde_json::Value)]) -> usize {
@@ -574,4 +462,302 @@ async fn a_client_that_disconnects_stops_the_turn() {
         2,
         "no third run for a client that left"
     );
+}
+
+/// The streaming mirror of the client's own `WebSearch` in a server-tool turn:
+/// one `tool_use` block, no invented search.
+#[tokio::test]
+async fn a_streamed_client_websearch_call_is_a_plain_tool_use() {
+    let (upstream_addr, upstream) = start_fake_upstream().await;
+    let run = sse_call(
+        0,
+        "WebSearch",
+        "call_ws",
+        &serde_json::json!({"query": "rust"}),
+    );
+    script(
+        &upstream,
+        vec![ok_response(sse_run("r1", &run, "completed"))],
+    );
+    let (engine, _) = start_fake_search_engine(FAKE_RESULTS_HTML).await;
+    let proxy_addr = start_proxy(all_server_tools_config(upstream_addr, engine)).await;
+
+    let client_decl = r#"{"name":"WebSearch","input_schema":{"type":"object",
+        "properties":{"query":{"type":"string"}},"required":["query"]}}"#;
+    let search_decl = r#"{"type":"web_search_20250305","name":"web_search"}"#;
+    let request = server_tools_request(true, &[client_decl, search_decl]);
+    let res = post_messages(proxy_addr, request).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let events = anthropic_events(&res.text().await.unwrap());
+
+    assert_eq!(assert_well_formed_blocks(&events), 1, "{events:?}");
+    let block = events
+        .iter()
+        .find(|(kind, _)| kind == "content_block_start")
+        .map(|(_, v)| &v["content_block"])
+        .expect("a content block");
+    assert_eq!(block["type"], "tool_use");
+    assert_eq!(block["name"], "WebSearch");
+    let delta = events
+        .iter()
+        .find(|(kind, _)| kind == "message_delta")
+        .map(|(_, v)| v)
+        .expect("message_delta");
+    assert_eq!(delta["delta"]["stop_reason"], "tool_use");
+    assert!(delta["usage"]["server_tool_use"].is_null(), "{delta}");
+}
+
+/// The streamed twin of the cut-short client call: the arguments stop part way.
+#[tokio::test]
+async fn a_streamed_cut_short_client_call_is_max_tokens() {
+    let (upstream_addr, upstream) = start_fake_upstream().await;
+    let partial = r#"{"command":"ls","path":"/ho"#;
+    let mut run = sse_call(0, "Bash", "call_b", &serde_json::json!({}));
+    run[1].1["delta"] = serde_json::json!(partial);
+    run[2].1["arguments"] = serde_json::json!(partial);
+    run[3].1["item"]["arguments"] = serde_json::json!(partial);
+    script(
+        &upstream,
+        vec![ok_response(sse_run("r1", &run, "completed"))],
+    );
+    let (engine, _) = start_fake_search_engine(FAKE_RESULTS_HTML).await;
+    let proxy_addr = start_proxy(all_server_tools_config(upstream_addr, engine)).await;
+
+    let client_decl = r#"{"name":"Bash","input_schema":{"type":"object",
+        "properties":{"command":{"type":"string"},"path":{"type":"string"}}}}"#;
+    let request = server_tools_request(true, &[client_decl, SEARCH_DECL]);
+    let res = post_messages(proxy_addr, request).await;
+    let events = anthropic_events(&res.text().await.unwrap());
+    let delta = events
+        .iter()
+        .find(|(kind, _)| kind == "message_delta")
+        .map(|(_, v)| v)
+        .expect("message_delta");
+    assert_eq!(delta["delta"]["stop_reason"], "max_tokens", "{events:?}");
+}
+
+/// A run's refusal or cut-short call can be visible only in its events: the
+/// terminal `output` omits it, or the rebuilt run drops it.
+#[tokio::test]
+async fn stop_signals_seen_only_in_the_events_reach_the_stop_reason() {
+    use serde_json::json;
+    type Events = Vec<(&'static str, serde_json::Value)>;
+
+    let full = json!({"command": "ls", "path": "/home"});
+    let call = || sse_call(1, "Bash", "call_b", &full);
+    let call_item = json!({"type": "function_call", "id": "fc_1", "call_id": "call_b",
+        "name": "Bash", "arguments": full.to_string()});
+    let text_item = json!({"type": "message", "id": "msg_0", "role": "assistant",
+        "content": [{"type": "output_text", "text": "ok", "annotations": []}]});
+    let message = |kind: &'static str, content: serde_json::Value| {
+        (
+            kind,
+            json!({"output_index": 0, "item": {"type": "message", "id": "msg_0",
+                "role": "assistant", "content": content}}),
+        )
+    };
+    let added = || message("response.output_item.added", json!([]));
+    let delta = || {
+        (
+            "response.refusal.delta",
+            json!({"item_id": "msg_0", "output_index": 0, "content_index": 0, "delta": "No."}),
+        )
+    };
+    let refusal_done = (
+        "response.refusal.done",
+        json!({"item_id": "msg_0", "output_index": 0, "content_index": 0, "refusal": "No."}),
+    );
+    // The arguments stop part way and no `done` event follows.
+    let cut = || -> Events {
+        let mut run = call();
+        run.truncate(2);
+        run[1].1["delta"] = json!(r#"{"command":"ls","path":"/ho"#);
+        run
+    };
+
+    let cases: Vec<(&str, Events, serde_json::Value, &str)> = vec![
+        (
+            "terminal output omits the refusal",
+            [vec![added(), delta()], call()].concat(),
+            json!([call_item]),
+            "refusal",
+        ),
+        (
+            "refusal delta with no message item",
+            [vec![delta()], call()].concat(),
+            json!([]),
+            "refusal",
+        ),
+        (
+            "only refusal.done",
+            [vec![refusal_done], call()].concat(),
+            json!([]),
+            "refusal",
+        ),
+        (
+            "item.done drops the refusal",
+            [
+                vec![
+                    added(),
+                    delta(),
+                    message("response.output_item.done", text_item["content"].clone()),
+                ],
+                call(),
+            ]
+            .concat(),
+            json!([]),
+            "refusal",
+        ),
+        (
+            "a refusal with no client call",
+            vec![delta()],
+            json!([]),
+            "refusal",
+        ),
+        (
+            "terminal output has the whole call",
+            cut(),
+            json!([call_item]),
+            "max_tokens",
+        ),
+        (
+            "terminal output omits the cut call",
+            cut(),
+            json!([text_item]),
+            "max_tokens",
+        ),
+    ];
+
+    let client_decl = r#"{"name":"Bash","input_schema":{"type":"object",
+        "properties":{"command":{"type":"string"},"path":{"type":"string"}}}}"#;
+    let mut wrong = Vec::new();
+    for (name, mut events, output, expected) in cases {
+        events.push((
+            "response.completed",
+            json!({"response": {"id": "r1", "object": "response", "created_at": 1,
+                "status": "completed", "model": "gpt-4o-mini", "output": output}}),
+        ));
+        let (upstream_addr, upstream) = start_fake_upstream().await;
+        script(&upstream, vec![ok_response(sse_run("r1", &events, "none"))]);
+        let (engine, _) = start_fake_search_engine(FAKE_RESULTS_HTML).await;
+        let proxy_addr = start_proxy(all_server_tools_config(upstream_addr, engine)).await;
+
+        let request = server_tools_request(true, &[client_decl, SEARCH_DECL]);
+        let res = post_messages(proxy_addr, request).await;
+        let reply = anthropic_events(&res.text().await.unwrap());
+        let stop = reply
+            .iter()
+            .find(|(kind, _)| kind == "message_delta")
+            .map(|(_, v)| v["delta"]["stop_reason"].clone())
+            .expect("message_delta");
+        if stop != expected {
+            wrong.push(format!("{name}: {stop}, expected {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// One run whose terminal `output` lists its text but not the call it streamed.
+fn sse_run_omitting_the_call(name: &str, args: &serde_json::Value) -> String {
+    use serde_json::json;
+    let mut events = sse_text(0, "ok");
+    events.extend(sse_call(1, name, "call_o", args));
+    events.push((
+        "response.completed",
+        json!({"response": {"id": "r1", "object": "response", "created_at": 1,
+            "status": "completed", "model": "gpt-4o-mini", "output": [
+                {"type": "message", "id": "msg_0", "role": "assistant",
+                 "content": [{"type": "output_text", "text": "ok", "annotations": []}]}]}}),
+    ));
+    sse_run("r1", &events, "none")
+}
+
+fn final_stop_reason(events: &[(String, serde_json::Value)]) -> serde_json::Value {
+    events
+        .iter()
+        .rev()
+        .find(|(kind, _)| kind == "message_delta")
+        .map(|(_, v)| v["delta"]["stop_reason"].clone())
+        .expect("message_delta")
+}
+
+/// A client call the client was sent ends the turn `tool_use`, although the
+/// terminal `output` leaves it out. With `pause_turn` at its limit too.
+#[tokio::test]
+async fn a_client_call_missing_from_the_terminal_output_still_ends_tool_use() {
+    let client_decl = r#"{"name":"Bash","input_schema":{"type":"object",
+        "properties":{"command":{"type":"string"}}}}"#;
+    let (upstream_addr, upstream) = start_fake_upstream().await;
+    script(
+        &upstream,
+        vec![ok_response(sse_run_omitting_the_call(
+            "Bash",
+            &serde_json::json!({"command": "ls"}),
+        ))],
+    );
+    let (engine, _) = start_fake_search_engine(FAKE_RESULTS_HTML).await;
+    let proxy_addr = start_proxy(all_server_tools_config(upstream_addr, engine)).await;
+
+    let request = server_tools_request(true, &[client_decl, SEARCH_DECL]);
+    let res = post_messages(proxy_addr, request).await;
+    let events = anthropic_events(&res.text().await.unwrap());
+    assert_eq!(assert_well_formed_blocks(&events), 2, "{events:?}");
+    assert_eq!(final_stop_reason(&events), "tool_use", "{events:?}");
+}
+
+/// A call to one of the loop's own tools is served although the terminal
+/// `output` leaves it out.
+#[tokio::test]
+async fn a_server_tool_call_missing_from_the_terminal_output_is_served() {
+    let (upstream_addr, upstream) = start_fake_upstream().await;
+    script(
+        &upstream,
+        vec![
+            ok_response(sse_run_omitting_the_call(
+                "proxy_web_search",
+                &serde_json::json!({"queries": ["rust"]}),
+            )),
+            ok_response(sse_run("r2", &sse_text(0, "Final answer."), "completed")),
+        ],
+    );
+    let (engine, _) = start_fake_search_engine(FAKE_RESULTS_HTML).await;
+    let proxy_addr = start_proxy(all_server_tools_config(upstream_addr, engine)).await;
+
+    let res = post_messages(proxy_addr, server_tools_request(true, &[SEARCH_DECL])).await;
+    let text = res.text().await.unwrap();
+    assert!(text.contains("web_search_tool_result"), "{text}");
+    assert!(text.contains("Final answer."), "{text}");
+}
+
+/// The paused round: a search to serve and a client call the terminal `output`
+/// leaves out. The client has a tool to run, so the turn is not `pause_turn`.
+#[tokio::test]
+async fn a_paused_round_with_an_omitted_client_call_ends_tool_use() {
+    use serde_json::json;
+    let search = json!({"queries": ["rust"]});
+    let mut events = sse_call(0, "proxy_web_search", "call_s", &search);
+    events.extend(sse_call(1, "Bash", "call_b", &json!({"command": "ls"})));
+    events.push((
+        "response.completed",
+        json!({"response": {"id": "r1", "object": "response", "created_at": 1,
+            "status": "completed", "model": "gpt-4o-mini", "output": [
+                {"type": "function_call", "id": "fc_0", "call_id": "call_s",
+                 "name": "proxy_web_search", "arguments": search.to_string()}]}}),
+    ));
+    let (upstream_addr, upstream) = start_fake_upstream().await;
+    script(&upstream, vec![ok_response(sse_run("r1", &events, "none"))]);
+    let (engine, _) = start_fake_search_engine(FAKE_RESULTS_HTML).await;
+    let mut config = (*all_server_tools_config(upstream_addr, engine)).clone();
+    config.server_tools = openai_to_anthropic_proxy::config::ServerToolsConfig {
+        max_rounds: Some(1),
+        pause_turn: true,
+    };
+    let proxy_addr = start_proxy(std::sync::Arc::new(config)).await;
+
+    let client_decl = r#"{"name":"Bash","input_schema":{"type":"object",
+        "properties":{"command":{"type":"string"}}}}"#;
+    let request = server_tools_request(true, &[client_decl, SEARCH_DECL]);
+    let res = post_messages(proxy_addr, request).await;
+    let reply = anthropic_events(&res.text().await.unwrap());
+    assert_eq!(final_stop_reason(&reply), "tool_use", "{reply:?}");
 }

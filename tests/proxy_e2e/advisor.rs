@@ -53,7 +53,7 @@ async fn advisor_disabled_is_byte_for_byte_identical() {
                 "stop_sequence": null,
                 "usage": {
                     "input_tokens": 7,
-                    "output_tokens": 3
+                    "output_tokens": 3, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation": null, "service_tier": "standard"
                 }
             }),
             "{label}: the client response must be byte-identical to the pre-advisor path"
@@ -1254,9 +1254,9 @@ async fn a_zero_limit_in_a_built_config_means_no_limit() {
 }
 
 /// DEFECT 3: `timeout_secs: Some(0)` in a built config means "no limit",
-/// exactly like a configured `0` — no per-request timeout override, so the
-/// GLOBAL `request_timeout` is the only bound. Proof: the advisor POST is
-/// stalled for 2s — longer than the 1s a per-request timeout would allow —
+/// exactly like a configured `0` — the advisor call has no limit of its own,
+/// so the GLOBAL `request_timeout` is the only bound. Proof: the advisor POST is
+/// stalled for 2s — longer than the 1s the bounded case allows —
 /// and it still succeeds.
 #[tokio::test]
 async fn a_zero_timeout_in_a_built_config_means_no_limit() {
@@ -1270,7 +1270,7 @@ async fn a_zero_timeout_in_a_built_config_means_no_limit() {
         ],
     );
     // Attempt 1 = executor (fast); attempt 2 = advisor (stalled 2s, which
-    // is LONGER than the 1s per-request timeout the bounded case uses);
+    // is LONGER than the 1s limit the bounded case uses);
     // attempt 3 = final executor (fast).
     *upstream.delay_per_attempt.lock().await =
         VecDeque::from([Duration::ZERO, Duration::from_secs(2), Duration::ZERO]);
@@ -1297,7 +1297,7 @@ async fn a_zero_timeout_in_a_built_config_means_no_limit() {
         .unwrap();
     assert_eq!(
         result["content"]["type"], "advisor_result",
-        "the stalled advisor call still completed: no per-request timeout was applied"
+        "the stalled advisor call still completed: it had no limit of its own"
     );
     assert_eq!(result["content"]["text"], "Slow but useful advice.");
 }
@@ -1382,14 +1382,14 @@ async fn advisor_unlimited_max_tokens_omits_the_cap() {
     );
 }
 
-/// `timeout_secs = 0` means "no limit": no per-request timeout override is
-/// sent, so the GLOBAL `request_timeout` (the reqwest client's own timeout)
-/// is the only bound. Proof: the advisor POST is stalled for 2s — longer
-/// than the 1s a per-request timeout would allow — and it still succeeds.
+/// `timeout_secs = 0` means "no limit": the advisor call has no limit of its
+/// own, so the GLOBAL `request_timeout` is the only bound. Proof: the advisor
+/// POST is stalled for 2s — longer than the 1s the bounded case allows — and
+/// it still succeeds.
 /// (The bounded counterpart is `advisor_timeout_degrades_gracefully`: the
 /// same stall with `timeout_secs: 1` degrades to `unavailable`.)
 #[tokio::test]
-async fn advisor_unlimited_timeout_sends_no_per_request_timeout() {
+async fn advisor_unlimited_timeout_is_bounded_only_by_request_timeout() {
     let (upstream_addr, upstream) = start_fake_upstream().await;
     script(
         &upstream,
@@ -1400,7 +1400,7 @@ async fn advisor_unlimited_timeout_sends_no_per_request_timeout() {
         ],
     );
     // Attempt 1 = executor (fast); attempt 2 = advisor (stalled 2s, which
-    // is LONGER than the 1s per-request timeout the bounded case uses);
+    // is LONGER than the 1s limit the bounded case uses);
     // attempt 3 = final executor (fast).
     *upstream.delay_per_attempt.lock().await =
         VecDeque::from([Duration::ZERO, Duration::from_secs(2), Duration::ZERO]);
@@ -1427,7 +1427,7 @@ async fn advisor_unlimited_timeout_sends_no_per_request_timeout() {
         .unwrap();
     assert_eq!(
         result["content"]["type"], "advisor_result",
-        "the stalled advisor call still completed: no per-request timeout was applied"
+        "the stalled advisor call still completed: it had no limit of its own"
     );
     assert_eq!(result["content"]["text"], "Slow but useful advice.");
 }
@@ -3001,7 +3001,7 @@ async fn b9_disabled_without_declaration_is_still_byte_identical() {
             "model": "gpt-4o-mini",
             "stop_reason": "end_turn",
             "stop_sequence": null,
-            "usage": {"input_tokens": 7, "output_tokens": 3}
+            "usage": {"input_tokens": 7, "output_tokens": 3, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation": null, "service_tier": "standard"}
         })
     );
     let sent = upstream.received_all.lock().await.clone();
@@ -3116,7 +3116,7 @@ async fn two_sections_disabled_no_declaration_preserves_second_section() {
                     "model": "gpt-4o-mini",
                     "stop_reason": "end_turn",
                     "stop_sequence": null,
-                    "usage": {"input_tokens": 7, "output_tokens": 3}
+                    "usage": {"input_tokens": 7, "output_tokens": 3, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation": null, "service_tier": "standard"}
                 })
             );
         }

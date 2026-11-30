@@ -150,6 +150,36 @@ pub fn unsupported_parameter(status: StatusCode, body: &str) -> Option<RequestPa
         .find(|param| envelope.names(*param))
 }
 
+/// Names an upstream may give the structured-output format it refuses.
+const FORMAT_NAMES: &[&str] = &[
+    "text.format",
+    "json_schema",
+    "response_format",
+    "structured output",
+    "'text'",
+    "`text`",
+];
+
+/// Does this body say the upstream has no structured outputs? Returns its
+/// message. The same two signals as [`unsupported_parameter`]; a schema the
+/// upstream calls invalid is a different complaint and is left as it is.
+pub(crate) fn rejected_output_format(status: StatusCode, body: &str) -> Option<String> {
+    if !matches!(status.as_u16(), 400 | 422) {
+        return None;
+    }
+    let envelope = ErrorEnvelope::parse(body);
+    let haystack = envelope.haystack();
+    let param = envelope.param.to_ascii_lowercase();
+    let names_format = param == "text"
+        || param.starts_with("text.")
+        || FORMAT_NAMES.iter().any(|name| haystack.contains(name));
+    (names_format
+        && envelope.is_unsupported_signal()
+        && !haystack.contains("invalid schema")
+        && !haystack.contains("invalid_json_schema"))
+    .then_some(envelope.message)
+}
+
 /// The handful of error-envelope fields we care about, flattened from
 /// either wire shape: the Responses API's flat body
 /// (`{ "code": .., "message": .., "param": .. }`) or the Chat

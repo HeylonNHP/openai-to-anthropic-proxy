@@ -32,7 +32,7 @@ The table below spells each one out. A `—` means the option is file-only.
 | `upstream_base_url` | `UPSTREAM_BASE_URL` | (required) | Address of your OpenAI-compatible API. |
 | `upstream_api_key` | `UPSTREAM_API_KEY` | (required) | Your API key for that service. |
 | `upstream_path` | `UPSTREAM_PATH` | `/v1/responses` | Don't change unless your provider uses a different endpoint. |
-| `request_timeout_secs` | `REQUEST_TIMEOUT_SECS` | 600 | How long to wait before giving up on one request (10 minutes). |
+| `request_timeout_secs` | `REQUEST_TIMEOUT_SECS` | 600 | How long to wait before giving up on one upstream request (10 minutes). A streamed reply may run longer: there it limits only the silence. |
 | `listen_addr` | `LISTEN_ADDR` | `0.0.0.0:8085` | Where the proxy listens locally. |
 | `max_request_body_bytes` | `MAX_REQUEST_BODY_BYTES` | 33554432 | Biggest request Claude Code can send (32 MB). Leave alone. |
 | `min_output_tokens` | `MIN_OUTPUT_TOKENS` | 16 | Smallest output cap sent upstream. A client `max_tokens` below it (Claude Code probes with 1) is raised to this, because OpenAI-style servers reportedly refuse less than 16. `0` turns the floor off. |
@@ -226,6 +226,7 @@ Any of these will do it:
 | Variable | What it does |
 | --- | --- |
 | `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` | Stops Claude Code's background traffic (updates, tips, error reporting). Handy behind a proxy. |
+| `CLAUDE_CODE_DISABLE_STRUCTURED_OUTPUTS` | Set to `1` if session titles or prompt hooks fail with a 400 from your upstream about structured output or `text.format`. Claude Code then stops asking for a JSON schema (read from the 2.1.332 bundle, not tried). |
 | `CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS` | How long Claude Code waits for the proxy's `/v1/models` (default 3000). |
 | `ANTHROPIC_CUSTOM_MODEL_OPTION` | Adds an extra entry to the `/model` picker. |
 

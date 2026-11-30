@@ -42,6 +42,9 @@ pub struct FakeUpstream {
     pub canned: Arc<Mutex<Option<String>>>,
     /// Canned SSE body to return for any POST.
     pub canned_stream: Arc<Mutex<Option<String>>>,
+    /// Pause before every SSE event after the first, for any streamed
+    /// reply: the reply is then sent event by event.
+    pub event_gap: Arc<Mutex<Option<Duration>>>,
     /// Canned error response (status + body) to return.
     pub canned_error: Arc<Mutex<Option<(StatusCode, String)>>>,
     /// Extra response headers sent with `canned_error`.
@@ -99,7 +102,13 @@ pub async fn handle_fake(State(s): State<FakeUpstream>, body: Bytes) -> Response
     *s.received.lock().await = Some(body);
     // Per-attempt responses take priority. Once exhausted, fall
     // through to the legacy single-shot fields.
+    let gap = *s.event_gap.lock().await;
     if let Some(resp) = next {
+        if let (Some(gap), Some(sse)) = (gap, resp.body.as_deref())
+            && sse.starts_with("event: ")
+        {
+            return paced_sse(sse, gap);
+        }
         return build_fake_response(resp);
     }
     let err = s.canned_error.lock().await.clone();
@@ -120,6 +129,9 @@ pub async fn handle_fake(State(s): State<FakeUpstream>, body: Bytes) -> Response
     }
     let stream = s.canned_stream.lock().await.clone();
     if let Some(stream) = stream {
+        if let Some(gap) = gap {
+            return paced_sse(&stream, gap);
+        }
         return Response::builder()
             .status(StatusCode::OK)
             .header("content-type", "text/event-stream")
@@ -275,10 +287,7 @@ pub async fn start_proxy_with_store(
     config: Arc<Config>,
     store: Arc<openai_to_anthropic_proxy::MappingsStore>,
 ) -> SocketAddr {
-    let client = reqwest::Client::builder()
-        .timeout(config.request_timeout)
-        .build()
-        .unwrap();
+    let client = openai_to_anthropic_proxy::proxy::upstream_client(config.request_timeout).unwrap();
     let app = openai_to_anthropic_proxy::proxy::router(
         config,
         store,
@@ -306,10 +315,7 @@ pub async fn start_proxy_with_captured_stores(
     let store = Arc::new(MappingsStore::seeded(Arc::new(
         RuntimeMappings::from_config(&config),
     )));
-    let client = reqwest::Client::builder()
-        .timeout(config.request_timeout)
-        .build()
-        .unwrap();
+    let client = openai_to_anthropic_proxy::proxy::upstream_client(config.request_timeout).unwrap();
     let app = openai_to_anthropic_proxy::proxy::router_with_stores(
         config,
         store,
@@ -773,4 +779,134 @@ pub fn failed_reply(error: Option<&str>, partial_text: Option<&str>) -> String {
             "model":"any","output":{output},"error":{error},
             "usage":{{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}}"#
     )
+}
+
+/// `sse` as a streaming reply that pauses `gap` between its events.
+pub fn paced_sse(sse: &str, gap: Duration) -> Response {
+    let events: VecDeque<String> = sse.split_inclusive("\n\n").map(str::to_owned).collect();
+    let body =
+        futures_util::stream::unfold((events, true), move |(mut events, first)| async move {
+            let event = events.pop_front()?;
+            if !first {
+                tokio::time::sleep(gap).await;
+            }
+            Some((Ok::<_, std::convert::Infallible>(event), (events, false)))
+        });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(body))
+        .unwrap()
+}
+
+/// One Responses SSE stream: `events` are `(type, payload fields)`; the
+/// `response.created` / `response.completed` envelope is added around them.
+/// The terminal event's `output` is empty, as many upstreams send it.
+pub fn sse_run(id: &str, events: &[(&str, serde_json::Value)], status: &str) -> String {
+    let envelope = |status: &str| {
+        serde_json::json!({
+            "id": id, "object": "response", "created_at": 1, "status": status,
+            "model": "gpt-4o-mini", "output": [],
+            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        })
+    };
+    let mut all = vec![(
+        "response.created",
+        serde_json::json!({"response": envelope("in_progress")}),
+    )];
+    all.extend(events.iter().cloned());
+    if status != "none" {
+        let terminal = if status == "completed" {
+            "response.completed"
+        } else {
+            "response.failed"
+        };
+        all.push((terminal, serde_json::json!({"response": envelope(status)})));
+    }
+    all.iter()
+        .map(|(kind, payload)| {
+            let mut data = payload.clone();
+            data["type"] = serde_json::json!(kind);
+            format!("event: {kind}\ndata: {data}\n\n")
+        })
+        .collect()
+}
+
+/// The events of an assistant text message at `output_index`.
+pub fn sse_text(output_index: u32, text: &str) -> Vec<(&'static str, serde_json::Value)> {
+    let item = |content: serde_json::Value, status: &str| {
+        serde_json::json!({
+            "type": "message", "id": format!("msg_{output_index}"),
+            "role": "assistant", "status": status, "content": content,
+        })
+    };
+    vec![
+        (
+            "response.output_item.added",
+            serde_json::json!({"output_index": output_index, "item": item(serde_json::json!([]), "in_progress")}),
+        ),
+        (
+            "response.output_text.delta",
+            serde_json::json!({
+                "item_id": format!("msg_{output_index}"), "output_index": output_index,
+                "content_index": 0, "delta": text,
+            }),
+        ),
+        (
+            "response.output_item.done",
+            serde_json::json!({
+                "output_index": output_index,
+                "item": item(serde_json::json!([{"type": "output_text", "text": text, "annotations": []}]), "completed"),
+            }),
+        ),
+    ]
+}
+
+/// The Anthropic events of an SSE response body: `(type, payload)`.
+pub fn anthropic_events(text: &str) -> Vec<(String, serde_json::Value)> {
+    text.split("\n\n")
+        .filter_map(|chunk| {
+            let data = chunk.lines().find_map(|l| l.strip_prefix("data: "))?;
+            let v: serde_json::Value = serde_json::from_str(data).unwrap();
+            Some((v["type"].as_str().unwrap().to_owned(), v))
+        })
+        .collect()
+}
+
+/// The events of a function call at `output_index`.
+pub fn sse_call(
+    output_index: u32,
+    name: &str,
+    call_id: &str,
+    args: &serde_json::Value,
+) -> Vec<(&'static str, serde_json::Value)> {
+    let args = args.to_string();
+    let item = |arguments: &str| {
+        serde_json::json!({
+            "type": "function_call", "id": format!("fc_{output_index}"),
+            "call_id": call_id, "name": name, "arguments": arguments,
+        })
+    };
+    vec![
+        (
+            "response.output_item.added",
+            serde_json::json!({"output_index": output_index, "item": item("")}),
+        ),
+        (
+            "response.function_call_arguments.delta",
+            serde_json::json!({
+                "item_id": format!("fc_{output_index}"), "output_index": output_index, "delta": args,
+            }),
+        ),
+        (
+            "response.function_call_arguments.done",
+            serde_json::json!({
+                "item_id": format!("fc_{output_index}"), "output_index": output_index, "arguments": args,
+            }),
+        ),
+        (
+            "response.output_item.done",
+            serde_json::json!({"output_index": output_index, "item": item(&args)}),
+        ),
+    ]
 }

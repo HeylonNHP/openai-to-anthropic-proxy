@@ -380,9 +380,8 @@ pub struct Config {
 ///   and the **upstream's own default** applies. That default may be SMALLER
 ///   than the shipped one, so "no limit" here means "the proxy imposes no
 ///   cap", NOT "the answer may be long".
-/// * `timeout_secs: None` — no per-request timeout override. The global
-///   `request_timeout` still applies (the reqwest client is built with
-///   `.timeout(config.request_timeout)`), and a *bounded* value is always
+/// * `timeout_secs: None` — no limit of its own. The global
+///   `request_timeout` still applies, and a *bounded* value is always
 ///   clamped to it, so the advisor can never extend the operator's bound.
 ///
 /// ## `Some(0)` means the same as `None`
@@ -409,8 +408,8 @@ pub struct AdvisorConfig {
     /// together and cannot be split, so the proxy sends their sum. `None` =
     /// no limit: the proxy sends no `max_output_tokens` at all.
     pub reasoning_max_tokens: Option<u32>,
-    /// Per-request timeout for the advisor's upstream call. `None` = no
-    /// per-request override; the global `request_timeout` applies.
+    /// Time limit for the advisor's upstream call. `None` = none of its own;
+    /// the global `request_timeout` applies.
     pub timeout_secs: Option<u64>,
 }
 

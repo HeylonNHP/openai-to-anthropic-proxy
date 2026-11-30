@@ -147,7 +147,7 @@ can use all of them in one turn, in any order. Details are in
   `ping` events while a later run is in flight. A plain answer with no tool call
   is still delivered in one burst (each executor run is fetched whole).
 - **Usage.** `usage.server_tool_use` reports `web_search_requests` and
-  `web_fetch_requests` (a zero count is left out); the advisor's tokens are in
+  `web_fetch_requests`; the advisor's tokens are in
   `iterations[]`.
 - **Failure.** A tool never fails the request. If the *first* executor run
   fails, the error is returned with its HTTP status; if a later run fails, the
@@ -293,11 +293,14 @@ fails the test run.
   forwarded as an array of `input_text`/`input_image` parts by default
   (see `tool_result_images` in
   [proxy.json-guide.md](./proxy.json-guide.md#tool-result-images-tool_result_images)).
+- A `tool_reference` block inside a `tool_result` (what a tool search returns)
+  is sent as the text `Loaded tool: <name>`.
 - Assistant text becomes `output_text`, and `tool_use` blocks become
   `function_call` items emitted after the assistant message.
 - `tool_use.input` is serialized to JSON for OpenAI `arguments`.
 - `tools[]` is mapped through with JSON Schema parameters preserved.
 - `tool_choice`, `temperature`, `top_p`, and `max_tokens` are forwarded.
+- Structured outputs: `output_config.format` (or the deprecated `output_format`) of type `json_schema` becomes `text.format`, with the schema unchanged. `strict` is set only when the schema already meets the strict rules (an object root; every object closed with all its properties required; no keywords outside a small set), so an optional property stays optional but is not enforced by the upstream. If the upstream refuses the format as unsupported, the client gets a 400 beginning `output_config.format: Extra inputs are not permitted`, which Claude Code answers by resending without it.
 - `stop_sequences` are **not** forwarded — the Responses API has no `stop` field. The proxy logs a warning when it drops them.
 - Assistant `thinking` blocks (extended thinking) are replayed upstream according to `[reasoning_replay]`: by default the reasoning text is folded into the assistant message, so the model keeps its memory of its own prior reasoning. See [proxy.json-guide.md](./proxy.json-guide.md#reasoning-replay).
 - `stream: true` also enables usage reporting from the upstream.
@@ -317,15 +320,22 @@ fails the test run.
 
 The stream translator keeps track of open text and tool-use blocks, emits the right Anthropic content-block events as OpenAI deltas arrive, then closes the message when the upstream finishes.
 
+The client gets the shape it asked for even when the upstream did the other
+thing: a JSON reply to a streamed
+request is sent as one complete event stream, and an SSE reply to a buffered
+request is collected into one JSON message.
+
 A quiet upstream would leave the client with nothing to hear, so a `ping`
 event goes out every 10 seconds of silence — the same event Anthropic's own
 API sends, and the same cadence the server-tool path uses. Claude Code counts
 the bytes of a `ping` as activity: without them a reasoning model that goes
 quiet for five minutes trips Claude Code's stream-idle watchdog, which aborts
-the turn and retries the whole request. The keep-alive starts once
-`message_start` has been sent (a `ping` before it would break the event
-order), restarts whenever the client hears something else, and stops with the
-message.
+the turn and retries the whole request. A `ping` may not come before
+`message_start`, so if the upstream has answered but sends no event for 10
+seconds, the proxy opens the message itself (zero usage; the closing
+`message_delta` carries the real figures) and pings from then on. The
+keep-alive restarts whenever the client hears something else, and stops with
+the message.
 
 The same protection covers the wait *before* the upstream's first byte. A
 streaming request whose upstream has not answered within ten seconds

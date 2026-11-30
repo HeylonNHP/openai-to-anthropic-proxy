@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use crate::anthropic::CreateMessageRequest;
 use crate::error::AppError;
 use crate::model_rejection::detect_model_rejection;
-use crate::proxy::{AppState, build_outbound, resolve_upstream_model, send_upstream_once};
+use crate::proxy::{AppState, Limit, build_outbound, resolve_upstream_model, send_upstream_once};
 use crate::responses::{InputTokensRequest, InputTokensResponse};
 
 /// Characters per token, for every place the proxy converts between text and
@@ -87,13 +87,14 @@ async fn count_upstream(
         "{}/input_tokens",
         crate::proxy::upstream_url(&state.config).trim_end_matches('/')
     );
-    let resp = match send_upstream_once(state, &url, headers, body, Some(COUNT_TIMEOUT)).await {
-        Ok(resp) => resp,
-        Err(error) => {
-            tracing::warn!(%error, "token count request failed; estimating");
-            return None;
-        }
-    };
+    let resp =
+        match send_upstream_once(state, &url, headers, body, Limit::Total(COUNT_TIMEOUT)).await {
+            Ok(resp) => resp,
+            Err(error) => {
+                tracing::warn!(%error, "token count request failed; estimating");
+                return None;
+            }
+        };
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if status.is_success() {

@@ -143,6 +143,8 @@ your `model_aliases.map` keys plus `default_model`.
   output and replayed back upstream on the next turn.
 - **Reasoning-effort** mapping (`low`/`medium`/`high`/`xhigh`/`max`).
 - **Images** in user messages and in tool results, forwarded upstream.
+- **Structured outputs** (a JSON schema for the reply), where the upstream
+  supports them.
 - **Stop reasons and token usage** remapped into Anthropic's shape.
 - **Model aliases** with a `default_model` fallback when the upstream rejects
   a model outright.

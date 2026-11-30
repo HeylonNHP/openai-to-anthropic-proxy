@@ -11,6 +11,7 @@ mod error;
 pub mod responses;
 pub mod server_tool_id;
 pub mod stream;
+mod structured_output;
 
 pub mod anthropic;
 mod model_rejection;

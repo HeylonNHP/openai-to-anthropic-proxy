@@ -6,6 +6,17 @@ Anthropic schema for the entries added since, and checked a few of them
 against the installed Claude Code client. Nothing was run against a live
 upstream.
 
+A 2026-11-28 pass used four parallel research agents — two re-reading
+`src/`, two reading the installed Claude Code CLI's (v2.1.332) embedded
+JavaScript out of the native binary — and added section I, plus the
+client-impact evidence that settled G3's unverified clause. Section I's
+medium entries (I1–I4, I11 as first rated) were spot-checked against the current source
+when written; client-impact claims there are static readings of that one
+build, same evidence class as section H.
+
+Section J (2026-11-27) is an earlier client-versus-proxy comparison, kept
+under its own letter so its entries do not collide with section I's.
+
 **Before you start any item:**
 
 - Line references come from the research and may have drifted. Re-check each
@@ -207,8 +218,8 @@ so the proxy can only approximate it.
 
 - [x] **B8. The upstream gate's queue wait and 429 backoff sit outside every timeout**
   - Where: `src/upstream_gate.rs:80` (`acquire().await`), `:109`
-    (`tokio::time::sleep(wait)`), `:88` (`request.send()`); the client-level
-    timeout is at `src/main.rs:173`
+    (`tokio::time::sleep(wait)`), `:88` (`request.send()`); the client's
+    timeout is set in `proxy::upstream_client`
   - Problem: both the semaphore wait and the exponential backoff sleep run
     BEFORE `request.send()` is invoked, so neither the client-level
     `request_timeout` nor any per-request `.timeout()` covers them. Queue
@@ -280,11 +291,24 @@ so the proxy can only approximate it.
 
 ## D. Request features that are silently dropped
 
-- [ ] **D1. Structured outputs (`output_config.format` / `output_format`)**
-  - Where: `src/anthropic.rs:91-94` (`OutputConfig` has only `effort`),
-    `src/translate.rs:344` (`text` always `None`), `src/responses.rs:292`
-  - Fix: map to the Responses `text.format` json_schema.
-  - Severity: low for the interactive CLI, high for `--json-schema` and SDK use.
+- [x] **D1. Structured outputs (`output_config.format` / `output_format`)**
+  - Where: `src/structured_output.rs`; the refusal rewording is in
+    `src/proxy.rs` (`send_success`) and `src/capabilities.rs`
+    (`rejected_output_format`).
+  - Fixed: mapped to the Responses `text.format` json_schema, schema
+    unchanged, `strict` only when it already meets strict rules. An upstream
+    that refuses the format gets reworded to a 400 Claude Code recognises.
+  - Client use (read from Claude Code 2.1.332's embedded JS): sent for session
+    titles, rename names, prompt hooks and `/ship` texts, also to a custom
+    base URL unless Claude Code is in gateway mode.
+  - Not covered: an upstream that ignores `text.format` behaves as before. A
+    refusal worded unlike the recognised ones is passed on unchanged, so
+    those requests fail where the field used to be dropped
+    (`CLAUDE_CODE_DISABLE_STRUCTURED_OUTPUTS` is the client-side way out). A
+    refusal inside an upstream stream or a `status: failed` reply is not
+    reworded. After an early stream start (a queued or backing-off request)
+    it is reworded but arrives as an in-stream `error`, which the client's
+    400 check cannot match. Nothing run against a live upstream.
 
 - [ ] **D2. Warn when beta-only fields are dropped**
   - Where: `src/anthropic.rs:38-86`
@@ -473,7 +497,7 @@ so the proxy can only approximate it.
   - Problem: markers apply only to user text, image and document blocks (and
     `tool_result` images), and only for allowlisted models. System, tool and
     assistant markers and `ttl` are ignored. The usage `cache_creation` object
-    is not emitted; non-standard flat `cache_creation_input_tokens_5m/_1h`
+    is always `null` (no TTL breakdown); non-standard flat `cache_creation_input_tokens_5m/_1h`
     fields are sent instead, and `cache_creation_input_tokens_1h` is hard-coded
     to 0.
   - Mostly inherent, since OpenAI caches the prefix automatically.
@@ -492,7 +516,11 @@ so the proxy can only approximate it.
     prefix and no fixed length — so the `call_…` and `msg_resp_…` ids are
     **accepted**. The `toolu_` prefix is what Anthropic mints, not what it
     requires. The `message.model` echo is still unaddressed.
-  - Unverified: whether any client logic keys on `message.model`.
+  - Was unverified; settled by the 2026-11-28 decompilation pass: the CLI
+    DOES key on `message.model` — a read of it warms
+    `servedModelsByRequestedModel`, later consumed by served-model
+    mismatch checks — so the echo feeds model-tracking lane logic, not
+    rendering. The echo itself is still unaddressed in the proxy.
 
 - [ ] **G4. Parallel tool-call blocks overlap**
   - Where: `src/stream.rs:642-683`, `:943-960`
@@ -711,7 +739,347 @@ strong evidence, not proof.
 
 ---
 
-## I. Found by comparing the installed client with the proxy (2026-11-27)
+## I. From the 2026-11-28 pass: decompiled client + source re-read
+
+Source: four parallel research agents — two re-read `src/`, two read the
+CLI's embedded JavaScript (v2.1.332, strings dump of the native binary).
+Client-impact claims are static readings of that one build; anything
+neither confirmed in the JS nor in the code is marked *unverified*.
+The medium entries were spot-checked against the current source when
+written. Nothing was run against a live upstream.
+
+### I.a. Response and streaming correctness
+
+- [x] **I1. The server-tool `assemble` lets `tool_use` outrank `max_tokens` and `refusal`**
+  - Where: `src/tools/server_loop/render.rs` (`assemble`, used by `render`
+    and `finish_streaming`).
+  - Problem: a pending client `tool_use` overrode every other stop reason, so
+    a refused final run still had its tools executed, and a cut-short call
+    was run with truncated input instead of retried with a bigger budget. The
+    plain path ranks both the other way.
+  - Fix: the last run's `refusal`, then `max_tokens`, outrank a pending tool.
+    A pause with nothing pending still outranks `max_tokens`.
+  - Not covered: only the LAST run's reason is read. A middle round that is
+    refused or cut off, and also calls a server tool, is still served, and
+    its reason is lost.
+  - Severity: medium.
+
+- [x] **I2. The client-level `request_timeout` bounds the whole streamed body**
+  - Where: `src/proxy.rs` (`upstream_client`, `Limit`).
+  - Problem: reqwest's client-level total timeout covered the entire SSE
+    body, so a healthy streamed turn longer than `request_timeout_secs`
+    (default 600 s) died mid-stream with an in-stream `api_error`.
+  - Fix: the client now has only a `read_timeout` (silence before the reply
+    and between its parts). Every buffered call sets its own total limit.
+  - Not covered: an upstream that keeps sending bytes and never finishes is
+    not given up on while the client stays connected. An upstream that sends
+    nothing at all while it reasons is still cut off after
+    `request_timeout_secs` of silence.
+  - Severity: medium.
+
+- [x] **I3. The plain path never checks that the upstream actually streamed**
+  - Where: `src/proxy.rs` (`declares_stream`, `Attempt::execute`,
+    `Attempt::read_whole`), `src/tools/server_loop/live.rs` (`collect`).
+  - Problem: a JSON reply to a streamed request ended in an in-stream error,
+    and an SSE reply to a buffered request in a 502 "non-JSON body".
+  - Fix: `execute` reads the reply's `Content-Type` (and the body, once
+    read whole). The client gets the
+    shape it asked for; a `status: failed` JSON reply to a streamed request
+    is now an HTTP error.
+  - Not covered: on a streamed request only the header is read. A stream
+    labelled `application/json` is read whole, so the client gets it all at
+    once; JSON labelled `text/event-stream` still ends in an in-stream error,
+    as before; a missing or other `Content-Type` is trusted to be a stream. A
+    reply read whole is judged by its body. The advisor's and web search
+    compaction's own calls still expect JSON. A collected SSE reply takes no
+    stop signal from events its terminal `output` omits. The
+    `UnexpectedStreaming` / `Fallback` arms of the server-tool loop can no
+    longer be reached and are still there.
+  - Severity: medium.
+
+- [x] **I4. Silence between the committed HTTP 200 and the first SSE event**
+  - Where: `src/proxy.rs` (`TranslatorStream`), `src/stream.rs`
+    (`start_message`).
+  - Problem: once the upstream's headers arrived, the plain path sent no
+    byte and no `ping` until the upstream's first event.
+  - Fix: the keep-alive timer starts on the first poll. If it fires before
+    anything was sent, the translator's `message_start` goes out and the
+    pings follow.
+  - Not covered: an upstream whose first output is content with no
+    `response.created` before it still gets no pings. A hung upstream is
+    now kept open towards the client until `request_timeout_secs` of silence
+    ends it with an in-stream error.
+  - Severity: medium.
+
+- [x] **I5. A client `WebSearch` call is also presented as a completed server search**
+  - Where: `src/translate.rs` (`is_web_search_function_call`), shared by the
+    plain, buffered and server-tool paths
+  - Problem: the lowercase `web_search` name was exempt when the client
+    declared it as its own function tool, but `WebSearch` always matched. So
+    every call to Claude Code's `WebSearch` also produced an invented
+    `server_tool_use` / `web_search_tool_result` pair and counted a search
+    that had not run. The `tool_use` itself was right, and ran once.
+  - Fix: the declared-tool exemption now covers both names. A call to an
+    *undeclared* `WebSearch` / `web_search` is still read as a search.
+  - Confirmed in a 2026-11-28 proxy log and session transcript before the fix.
+  - Severity: medium (every main-loop web search).
+
+### I.b. Request features silently dropped (not in D2/D4/D5)
+
+- [ ] **I6. `safeguards` and `restore_if_safeguards_refused` are dropped without a warning**
+  - Where: no `safeguards` anywhere in `src/`; not declared in
+    `CreateMessageRequest` (`src/anthropic.rs:45-93`); JS marker
+    `extraBodyParams:{safeguards:` — `safeguards:[{type,classifier_context}]`
+    plus betas `dangerous-tool-use-2026-09-03`,
+    `auto-mode-classifier-2026-07-16`, `subagent-review-2026-11-17`.
+  - Problem: the top-level `safeguards` field rides along on auto-mode
+    requests (auto_mode is a common permission mode) and is silently
+    ignored — not in D2's drop list. The CLI also reads back
+    `restore_if_safeguards_refused === true` to drive a
+    "safeguards refused → switch model" lane that can never engage through
+    the proxy, with no log either way.
+  - Client impact: running an upstream safety classifier is inherent to an
+    OpenAI upstream; the *silence* is the gap (security-adjacent feature
+    dropped invisibly). Suppression via beta policy does not apply — the
+    fields arrive via `extraBodyParams`, not the org-gated
+    `CLAUDE_CODE_EXTRA_BODY`.
+  - Fix: add `safeguards` and `restore_if_safeguards_refused` to D2's
+    warn-once list.
+  - Severity: low-medium (inherent but uncatalogued, security-adjacent).
+
+- [ ] **I7. `context_hint` and its beta are dropped without a warning**
+  - Where: no `context_hint` in `src/`; JS marker
+    `body:u?{context_hint:{enabled:!0,…target_tokens_saved:i}}` with beta
+    `context-hint-2026-04-09`.
+  - Problem: `context_hint:{enabled, target_tokens_saved}` asks the API to
+    emit compaction hints; the proxy drops field and beta with no log.
+  - Client impact: gated client-side; consumed via a `context_hint_sse`
+    error-origin tag and a `compact_micro_keep_recent` action with
+    `trigger:"context_hint"` — dropping it disables that compaction
+    trigger. Emitting hints against an OpenAI upstream is inherent.
+  - Fix: add `context_hint` to D2's warning list and note hints cannot be
+    produced.
+  - Severity: low-medium, conditional.
+
+- [x] **I8. `tool_reference` content blocks are dropped**
+  - Where: `src/translate.rs` (`tool_result_output`)
+  - Problem: a tool search (Claude Code's ToolSearch) returns a
+    `tool_result` holding only `tool_reference` blocks (`{tool_name}`).
+    They have no `text`, so they were dropped and the model saw an empty
+    result. (Not `ContentBlockParam::Unknown`, as first written: tool
+    result content is raw JSON.)
+  - Fix: each one becomes the text `Loaded tool: <name>`. The loaded tools'
+    schemas still arrive in the request's `tools`.
+  - Confirmed in a 2026-11-28 proxy log and session transcript before the fix.
+  - Severity: medium (every deferred tool load).
+
+- [ ] **I9. Tool `annotations` and `hints` are silently ignored**
+  - Where: `Tool` (`src/anthropic.rs:433-454`) declares
+    name/kind/description/input_schema/strict/options only; CLI JS builds
+    tools with `annotations:{title,readOnlyHint,destructiveHint,openWorld}`
+    and `hints:{search_hint,…,always_load}`.
+  - Problem: inbound `annotations` and `hints` are dropped without a log.
+    D4 lists `input_examples`, `defer_loading`, `allowed_callers` and
+    `eager_input_streaming` but not these.
+  - Client impact: Claude Code attaches them notably to MCP tools (where
+    `readOnlyHint` etc. are standard); advisory for Anthropic tooling and
+    near-neutral OpenAI-side, but the drop is silent.
+  - Fix: extend D4 — fold `title`/hints into the upstream tool description
+    or declare-and-warn.
+  - Severity: low.
+
+### I.c. Retry and error handling
+
+- [ ] **I10. The learned parameter-strip retry covers only `temperature` and `top_p`**
+  - Where: `src/capabilities.rs:53-62` (`RequestParam::ALL = [Temperature,
+    TopP]`), `:136-148` (`unsupported_parameter` gated on `ALL`); the
+    strip-retry loop is `src/proxy.rs:1067-1099`.
+  - Problem: proxy-injected fields with no strip path: forced
+    `strict: true` (`src/translate.rs:298`), `reasoning` incl. `summary`
+    (`src/translate.rs:355-360`, `src/proxy.rs:941-943` — A3 already warned
+    some servers reject it), `user` (`src/translate.rs:327-331`),
+    `prompt_cache_key` (`src/proxy.rs:972-974`), `parallel_tool_calls`
+    (`src/translate.rs:316-325`). A 400 naming any of them unsupported is
+    passed straight to the client, while `temperature`/`top_p` self-heal
+    process-wide.
+  - Client impact: *unverified* — needs an upstream that rejects one of
+    these keys; when it happens the proxy is unusable for that model with
+    no self-heal.
+  - Fix: add variants, or a generic "strip the named outbound key" fallback,
+    for the proxy-injected optional fields (the store's own docstring says
+    adding a variant is the only change needed).
+  - Severity: low-medium.
+
+### I.d. Response shape fidelity
+
+- [x] **I11. Usage keys the CLI's schema marks required-nullable are omitted when zero**
+  - Where: `UsageWire` and `ServerToolUseUsage` (`src/anthropic.rs`);
+    `src/stream.rs` (`capture_input_usage`, `capture_terminal`, `finish`).
+  - Problem: the CLI's (v2.1.332) assistant-message usage schema marks
+    `cache_creation_input_tokens`, `cache_read_input_tokens`, `cache_creation`
+    and `service_tier` nullable but not optional, and the proxy omitted them.
+    It also requires both counts inside a `server_tool_use` object, where the
+    proxy omitted a zero one.
+  - Impact, from a second static reading (2026-11-29), narrower than first
+    written: transcript resume uses a lenient schema; the unguarded
+    `cache_creation.ephemeral_1h_input_tokens` read is not reachable from
+    proxy data. Raw usage can reach the strict schema in a sampled,
+    telemetry-only SDK output check and in the internal `turn_handoff`
+    request. A partial `server_tool_use` can override the Agent tool's
+    defaults before its output is validated; no refusal was reproduced.
+  - Fix: always send the four keys (`cache_creation: null`,
+    `service_tier: "standard"`) and both server-tool counts. Because zero
+    cache counts are now explicit in `message_delta`, and can overwrite in
+    some client merges, counts reported early in a stream are no longer lost
+    to a later snapshot that says nothing about them.
+  - Not determined: Anthropic's real wire values, other CLI versions, and
+    whether the client serialises a message before `message_delta` updates it.
+  - Severity: low.
+
+- [ ] **I12. On the streaming path the `server_tool_use` input arrives as `""` → `{}`**
+  - Where: `src/stream.rs:1070-1090` — the start event carries
+    `input: {"query": "Web search"}` then an immediate `content_block_stop`,
+    with no `input_json_delta`; the buffered path keeps the object
+    (`build_content_blocks`).
+  - Problem: the client discards any object input at `content_block_start`
+    (it stores `input: ""`) and only accumulates `input_json_delta` — which
+    the proxy never sends for this block — so the recorded block ends as
+    `input: ""`, and the stop-time JSON parse turns it into `{}`. Every
+    streamed search turn therefore records/replays
+    `server_tool_use.input = {}` while the same turn non-streaming delivers
+    `{"query":"Web search"}`: a cross-path inconsistency in transcript,
+    replay, and input-hash telemetry.
+  - Client impact: verified mechanism (the start handler overwrites input,
+    the validator never checks it — silent); visible in transcript/history,
+    no crash. Extends G2: G2's fix alone (the fake query's content) would
+    not restore the value on the streaming path.
+  - Fix: follow `content_block_start` with one `input_json_delta` carrying
+    the JSON (the same buffered single-delta pattern as H4), or accept `{}`
+    and fold the observation into G2.
+  - Severity: medium-low.
+
+- [ ] **I13. `message_start.usage.input_tokens` is 0 on virtually every streamed turn**
+  - Where: `src/stream.rs:565-595` — `build_message_start` takes the
+    legacy-placeholder branch (`input_tokens: 0, output_tokens: 1`) unless
+    `input_usage_seen`, which is set only at the terminal event (after
+    `message_start` has gone out); only upstreams that put usage in
+    `response.created`/`in_progress` get the real branch. The early-start
+    placeholder is all-zero too.
+  - Problem: Anthropic's `message_start` carries the real input count
+    (input is known before generation); the proxy's almost never does. The
+    closing `message_delta` carries real usage and the client's merge folds
+    it in, so displayed/final usage is correct — but every read keyed to
+    `message_start` sees 0: the CLI's `first_request_input_tokens` ("lets a
+    consumer tell a cold prompt cache from a large prompt") and its
+    prompt-size latency bucket both sum `message_start` usage, so proxied
+    turns all bucket as 0-token prompts. B8 documents the *early-start*
+    placeholder, not the always-placeholder on the normal path.
+  - Client impact: telemetry/`@internal` fields; *unverified* whether any
+    non-telemetry logic keys on them (the `output_tokens` read is healed by
+    `Math.max`).
+  - Fix: buffering `message_start` until usage arrives is impractical with
+    streaming — forward `response.created`/`in_progress` usage when the
+    upstream provides it (already implemented) and document the remainder as
+    inherent; or accept as telemetry-only.
+  - Severity: low.
+
+- [ ] **I14. Adjacent text blocks are re-joined with inserted separators Anthropic never sent**
+  - Where: `src/translate.rs:1587-1588` (consecutive user text blocks merged
+    with a pushed `'\n'`), `:2282-2287` (assistant text blocks joined with
+    `'\n'`), `:381-388` (system blocks joined with `"\n\n"`), `:2643-2647`
+    (system-message blocks joined with `"\n"`).
+  - Problem: Anthropic delivers each text block as-is; the proxy injects
+    separators when merging — notably when prompt caching is unconfigured,
+    so every block's `cache_control` fails the `ephemeral` gate and all
+    blocks merge.
+  - Client impact: *unverified* — depends on Claude Code sending 2+ text
+    blocks in one message; the alteration is deterministic when it does.
+  - Fix: concatenate without inserting separators (or join only where the
+    client itself had separated), and note the choice in the translation
+    overview.
+  - Severity: low.
+
+- [ ] **I15. With N upstream searches, only the first result block carries results, and pairs are emitted out of position**
+  - Where: `src/stream.rs:1092-1120`, `src/translate.rs:3061-3072` (all
+    collected citations go to search #0; searches 2..N get `content: []`);
+    `src/translate.rs:3054-3084` (every pair hoisted to the FRONT of
+    `content`); `src/stream.rs:657-690` (`server_tool_use` start/stop
+    emitted while the preceding text block is still open — overlapping
+    blocks; G4 covers only parallel tool/tool overlap).
+  - Problem: later result blocks claim zero results; buffered ordering
+    doesn't reflect when the search happened; streaming overlaps open
+    blocks where Anthropic has one at a time.
+  - Client impact: Claude Code's renderer maps result entries directly, so
+    later searches show 0 results; its per-index block accumulator
+    tolerates the overlap (read from JS), so ordering is shape fidelity —
+    *unverified* for stricter SDKs.
+  - Fix: attribute each result block its results, emit pairs at their
+    chronological position, and close the text block before opening
+    `server_tool_use`.
+  - Severity: low.
+
+### I.e. Found while verifying I1 (probe tests against a fake upstream)
+
+- [x] **I16. The server-tool path loses some refusal and truncation signals**
+  - Where: `src/tools/server_loop/run.rs` (`StopSignals`), `live.rs`
+    (`consume`), `render.rs` (`translate_final`).
+  - Problem: a pending client tool was reported as `tool_use` although the
+    turn was refused or its call cut short, when (a) the round ending the turn
+    was already served (a pause or a failed re-run), so its output was
+    dropped; or (b) a streamed run showed it only in its events.
+  - Fix: each run's refused / cut-short flags are read as it happens (from
+    the response, and from the live translator) and carried into the session
+    result.
+  - Since fixed (with I17): a streamed paused round whose terminal `output`
+    omits a client call ends `tool_use`.
+  - Not covered: a re-run that fails part way through its stream keeps the
+    previous round's flags, and a client `tool_use` the failed run streamed,
+    even a complete one, is not counted, so the turn can end `end_turn` after
+    it.
+  - Severity: medium.
+
+- [x] **I17. A plain streamed tool call missing from the terminal `output` ends `end_turn`**
+  - Where: `src/stream.rs`, the terminal-event handler (`has_tool_use` was read
+    from `response.output` only); `src/tools/server_loop/live.rs` (`consume`,
+    `Items::add_missing_calls`).
+  - Problem: when `response.completed` carries `output: []`, a call that was
+    streamed to the client is followed by `stop_reason: "end_turn"` instead of
+    `tool_use`. The server-tool path gets the empty case right; when the
+    terminal `output` has other items but omits the call, both paths say
+    `end_turn`.
+  - Fix: the plain path remembers that it sent a client `tool_use` block. The
+    server-tool path adds each call announced by `output_item.added` and
+    missing from the terminal `output` back into the run's response, so it
+    also counts toward the stop reason, and the loop's own calls are served.
+  - Not covered: calls are matched by `call_id`, so an upstream that renamed
+    one in its terminal `output` would have it counted twice (a loop tool
+    would run twice). None is known to. Recovered calls are appended, not put
+    back at their stream position, so the next run's replay can separate a
+    reasoning item from its call.
+  - Severity: medium if an upstream sends that shape; which do is
+    *unverified*.
+
+- [ ] **I18. An empty `response.refusal.done` or `refusal.delta` marks the turn refused**
+  - Where: `src/stream.rs`, the `RefusalDelta` and `RefusalDone` arms set
+    `refused` without checking that the text is non-empty.
+  - Problem: an ordinary answer followed by an empty refusal event ends
+    `refusal`. The plain path always did this; the I16 fix brought the
+    `refusal.done` case to the server-tool path, which said `end_turn` before.
+  - Fix: set the flag only for non-empty text.
+  - Severity: low. No upstream is known to send it.
+
+- [ ] **I19. Whitespace `function_call_arguments.done` overwrites the streamed arguments**
+  - Where: `src/stream.rs` (`maybe_finalize_tool_args`),
+    `src/tools/server_loop/live.rs` (the `FunctionCallArgumentsDone` arm):
+    both guard on `is_empty`, not on blank.
+  - Problem: full argument deltas followed by a `done` carrying `"   "` give
+    the client `{}`, on both paths.
+  - Fix: treat blank like empty.
+  - Severity: low. No upstream is known to send it.
+
+---
+
+## J. Found by comparing the installed client with the proxy (2026-11-27)
 
 Source: three read-only passes over Claude Code 2.1.332 (its embedded JS, read
 statically) compared with the current proxy. The request-side pass also ran
@@ -720,7 +1088,7 @@ statically) compared with the current proxy. The request-side pass also ran
 real upstream). Everything else is a static reading, strong evidence and not
 proof. Whether an upstream rejects a given shape was not tested.
 
-- [ ] **I1. Tool Search is on by default and the proxy empties its results**
+- [ ] **J1. Tool Search is on by default and the proxy empties its results**
   - Client: with only `ANTHROPIC_BASE_URL` set, deferred-tool loading is on
     (`ENABLE_TOOL_SEARCH` unset means "tst"). The ToolSearch tool answers with
     `{"type":"tool_result","content":[{"type":"tool_reference","tool_name":"WebFetch"}]}`
@@ -738,7 +1106,7 @@ proof. Whether an upstream rejects a given shape was not tested.
     placeholder tool. Users can set `ENABLE_TOOL_SEARCH=false` meanwhile.
   - Severity: medium. Extends D4 and D5.
 
-- [ ] **I2. Upstream 401/403/404 pass through, and Claude Code retries a 401**
+- [ ] **J2. Upstream 401/403/404 pass through, and Claude Code retries a 401**
   - Client: a 401 shows "Please run /login" and is retried; a 404 shows
     "There's an issue with the selected model".
   - Proxy: `into_response` keeps the upstream status as it is
@@ -750,7 +1118,7 @@ proof. Whether an upstream rejects a given shape was not tested.
     path already does), with a message naming the upstream.
   - Severity: medium. Not covered by F2 (type mapping) or H6 (message text).
 
-- [ ] **I3. The proxy never sets `x-should-retry`**
+- [ ] **J3. The proxy never sets `x-should-retry`**
   - Client: 429 and every 5xx are retried (10 attempts, 32 s cap, so roughly
     2.5 to 3 minutes) unless the response says `x-should-retry: false`.
   - Proxy: no `x-should-retry` anywhere in `src/`. A passed-through
@@ -760,7 +1128,7 @@ proof. Whether an upstream rejects a given shape was not tested.
   - Fix: send `x-should-retry: false` on errors the proxy knows are permanent.
   - Severity: medium.
 
-- [ ] **I4. No ceiling on `max_tokens`**
+- [ ] **J4. No ceiling on `max_tokens`**
   - Client: asks for 32000 on an unrecognised model, 64000 on opus/sonnet-5
     and 128000 for the WebFetch summariser (*captured*). Its recovery
     matches only Anthropic's wording
@@ -775,7 +1143,7 @@ proof. Whether an upstream rejects a given shape was not tested.
     so the client's own recovery lowers the value.
   - Severity: medium.
 
-- [ ] **I5. `metadata.user_id` is JSON, and the 64-byte cut keeps the device id**
+- [ ] **J5. `metadata.user_id` is JSON, and the 64-byte cut keeps the device id**
   - Client: `{"device_id":"<64 hex>","account_uuid":"","session_id":"<uuid>"}`
     (*captured*, about 150 characters). The session id also travels in
     `X-Claude-Code-Session-Id`.
@@ -789,7 +1157,7 @@ proof. Whether an upstream rejects a given shape was not tested.
     header; never forward the device id.
   - Severity: low-medium (privacy).
 
-- [ ] **I6. Structured outputs matter to internal helpers, not `--json-schema`** (refines D1)
+- [ ] **J6. Structured outputs matter to internal helpers, not `--json-schema`** (refines D1)
   - `--json-schema` does not use `output_config.format`: Claude Code adds an
     ordinary `StructuredOutput` function tool (*captured*), which already
     works through the proxy. D1's "high for `--json-schema`" was overstated.
@@ -800,7 +1168,7 @@ proof. Whether an upstream rejects a given shape was not tested.
     hooks. Static only.
   - Severity: medium (was "low for the interactive CLI").
 
-- [ ] **I7. An error path closes a cut-off tool call as a complete block**
+- [ ] **J7. An error path closes a cut-off tool call as a complete block**
   - The same flaw B2 fixed for `max_tokens`, on the error path. `emit_error`
     and the `Failed`/`Error` arms call `finalize`, which closes the open tool
     block with repaired arguments, then send `error`. On an in-stream
@@ -810,7 +1178,7 @@ proof. Whether an upstream rejects a given shape was not tested.
     otherwise it usually fails validation. Static for the client half.
   - Severity: low-medium.
 
-- [ ] **I8. `message.model` echoes the upstream name, which makes thinking history "foreign"** (refines G3)
+- [ ] **J8. `message.model` echoes the upstream name, which makes thinking history "foreign"** (refines G3)
   - Client: an assistant message whose `model` differs from the requested one
     is treated as foreign, and signed thinking blocks are stripped from it
     when the next request is built. The set of served models is in memory
@@ -823,7 +1191,7 @@ proof. Whether an upstream rejects a given shape was not tested.
   - Fix: echo the model the client asked for.
   - Severity: low-medium. Answers G3's "unverified" question.
 
-- [ ] **I9. A per-conversation billing header is forwarded as instructions**
+- [ ] **J9. A per-conversation billing header is forwarded as instructions**
   - Client: `system[0]` is `x-anthropic-billing-header: cc_version=...; cc_entrypoint=...;`
     (*captured*), with a suffix that differs between conversations.
   - Proxy: nothing strips it, so the upstream reads a meaningless line and the
@@ -832,21 +1200,21 @@ proof. Whether an upstream rejects a given shape was not tested.
   - Fix: strip a leading system block that starts with `x-anthropic-billing-header:`.
   - Severity: low.
 
-- [ ] **I10. The `server_tool_use` start-block input never reaches the client** (refines G2/G8)
+- [ ] **J10. The `server_tool_use` start-block input never reaches the client** (refines G2/G8)
   - Claude Code discards a start block's `input` and rebuilds it from
     `input_json_delta`. The proxy puts `{"query":"Web search"}` in the start
     block and sends no delta, so the client stores `{}`. The result block is
     also sent after the text, not straight after the use.
   - Severity: low.
 
-- [ ] **I11. `message_delta` without a `stop_reason` is not tolerated** (refines H3)
+- [ ] **J11. `message_delta` without a `stop_reason` is not tolerated** (refines H3)
   - Claude Code reads `stop_reason` only when it is a string. A stream that
     ends with none and no completed blocks triggers a non-streaming re-send.
     The proxy produces this only on a stray `[DONE]`, which a Responses
     upstream does not send, so it is rare.
   - Severity: low.
 
-- [ ] **I12. Low-priority batch (docs and config)**
+- [ ] **J12. Low-priority batch (docs and config)**
   - `tool_addition` blocks inside `role: "system"` messages are dropped;
     static only, not reproduced.
   - `proxy_key` is accepted only as `X-Proxy-Key`, not as `Authorization` or
@@ -877,6 +1245,9 @@ proof. Whether an upstream rejects a given shape was not tested.
   "resume directly" nudge runs before any tool does.
 - **Placeholder `message_start` (B8 fix):** usage merges correctly, since a
   field from `message_delta` replaces a zero one.
+
+---
+
 
 ## Not planned (inherent or out of scope)
 
@@ -914,3 +1285,7 @@ ordinary `tool_use` / `tool_result` pair — would also settle G9 and G10.
 B8 is fixed: a queued or backing-off streaming request now gets the early
 start (placeholder `message_start` + pings) instead of silence before the
 first byte.
+
+Section I came from the 2026-11-28 pass (decompiled client + source
+re-read). Its medium entries are done. I6–I9 are catalogue-and-warn work in
+the D2/D4/D5 vein.

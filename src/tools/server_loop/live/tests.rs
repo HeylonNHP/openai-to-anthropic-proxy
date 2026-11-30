@@ -122,7 +122,7 @@ async fn text_is_forwarded_and_the_hidden_call_is_not() {
         completed(json!([])),
     ]));
 
-    let resp = consume(stream, &mut out, context()).await.unwrap();
+    let (resp, _) = consume(stream, &mut out, context()).await.unwrap();
 
     let (events, next) = drain(&mut rx);
     assert_eq!(
@@ -235,7 +235,7 @@ async fn done_items_supply_what_the_stream_did_not() {
         ),
         completed(json!([])),
     ]));
-    let resp = consume(stream, &mut out, context()).await.unwrap();
+    let (resp, _) = consume(stream, &mut out, context()).await.unwrap();
 
     match &resp.output[0] {
         OutputItem::Reasoning {
@@ -263,7 +263,7 @@ async fn the_terminal_output_is_used_when_it_has_content() {
         completed(json!([{"type": "message", "role": "assistant", "content": [
             {"type": "output_text", "text": "whole", "annotations": []}]}])),
     ]));
-    let resp = consume(stream, &mut out, context()).await.unwrap();
+    let (resp, _) = consume(stream, &mut out, context()).await.unwrap();
     assert_eq!(resp.output.len(), 1);
 }
 
@@ -351,4 +351,35 @@ async fn a_vanished_client_stops_the_run() {
     let stream = futures_util::stream::pending::<Result<SseEvent, String>>();
     let err = consume(stream, &mut out, context()).await.unwrap_err();
     assert!(err.to_string().contains("disconnected"), "{err}");
+}
+
+/// A call the terminal output leaves out is added back only if it opened a
+/// block: one seen only as `output_item.done` was never sent to the client.
+#[tokio::test]
+async fn only_an_opened_call_is_added_to_a_terminal_output_that_omits_it() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut out = Emitter::new(Some(&tx));
+    let stream = futures_util::stream::iter(sse(vec![
+        created(),
+        call_added(0, "Read", "call_r"),
+        args_delta(0, r#"{"path":"a"}"#),
+        (
+            "response.output_item.done",
+            json!({"output_index": 1, "item": {
+                "type": "function_call", "id": "fc", "call_id": "call_done_only",
+                "name": "Read", "arguments": "{}"}}),
+        ),
+        completed(json!([{"type": "message", "role": "assistant", "content": [
+            {"type": "output_text", "text": "ok", "annotations": []}]}])),
+    ]));
+    let (resp, _) = consume(stream, &mut out, context()).await.unwrap();
+    let ids: Vec<&str> = resp
+        .output
+        .iter()
+        .filter_map(|item| match item {
+            OutputItem::FunctionCall { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, ["call_r"]);
 }
