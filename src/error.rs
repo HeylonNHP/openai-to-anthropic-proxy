@@ -75,14 +75,14 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     let wait = text("retry-after-ms")
         .and_then(|v| v.parse::<f64>().ok())
         .filter(|ms| ms.is_finite() && *ms >= 0.0)
-        .map(|ms| Duration::from_secs_f64(ms / 1000.0))
+        .map(|ms| capped_secs(ms / 1000.0))
         .or_else(|| {
             let value = text("retry-after")?;
             value
                 .parse::<f64>()
                 .ok()
                 .filter(|s| s.is_finite() && *s >= 0.0)
-                .map(Duration::from_secs_f64)
+                .map(capped_secs)
                 .or_else(|| {
                     let date = httpdate::parse_http_date(value).ok()?;
                     Some(
@@ -92,6 +92,13 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
                 })
         })?;
     Some(wait.min(MAX_RETRY_AFTER))
+}
+
+/// `secs` as a [`Duration`], never above [`MAX_RETRY_AFTER`]. The cap has to
+/// come before the conversion: `Duration::from_secs_f64` panics on a value too
+/// big to hold (`1e30` is a finite, non-negative header value).
+fn capped_secs(secs: f64) -> Duration {
+    Duration::try_from_secs_f64(secs).map_or(MAX_RETRY_AFTER, |d| d.min(MAX_RETRY_AFTER))
 }
 
 /// The status the client is sent for an upstream failure.
@@ -124,8 +131,28 @@ fn client_status_for_upstream(status: StatusCode, body: &str) -> StatusCode {
 /// (`insufficient_quota`), which waiting does not clear. Everything else,
 /// including an ordinary rate limit, may be transient.
 fn upstream_failure_is_permanent(status: StatusCode, body: &str) -> bool {
-    matches!(status.as_u16(), 401 | 403 | 404)
-        || (status.as_u16() == 429 && body.to_ascii_lowercase().contains("insufficient_quota"))
+    matches!(status.as_u16(), 401 | 403 | 404) || (status.as_u16() == 429 && says_quota_spent(body))
+}
+
+/// Whether an upstream error body says the quota is spent (`insufficient_quota`).
+/// Waiting does not clear that, so it is never retried.
+#[must_use]
+pub fn says_quota_spent(body: &str) -> bool {
+    body.to_ascii_lowercase().contains("insufficient_quota")
+}
+
+/// The text of an upstream error as the client is sent it: `kind: message`.
+///
+/// The upstream's `code` is dropped from that text, and `insufficient_quota`
+/// often travels only as a code. It is kept when it names a spent quota, so
+/// [`upstream_failure_is_permanent`] can still see it.
+#[must_use]
+pub fn describe_upstream_error(kind: &str, code: &str, message: &str) -> String {
+    if says_quota_spent(code) && !says_quota_spent(kind) {
+        format!("{kind} (insufficient_quota): {message}")
+    } else {
+        format!("{kind}: {message}")
+    }
 }
 
 /// The Anthropic error `type` for an HTTP status.
@@ -146,6 +173,11 @@ const fn error_kind_for_status(status: u16) -> &'static str {
 
 /// The Anthropic error `type` for an error code the upstream sent inside a
 /// stream, where there is no HTTP status. Unknown codes are `api_error`.
+///
+/// An auth, permission or invalid-request code is `api_error` too, the same
+/// as [`AppError::reported_failure`] makes it a 502: it describes the proxy's
+/// own credentials or request, and `authentication_error` would make Claude
+/// Code say "run /login" while `invalid_request_error` would stop its retry.
 #[must_use]
 pub fn stream_error_kind(code: &str, message: &str) -> &'static str {
     let code = code.to_ascii_lowercase();
@@ -155,12 +187,6 @@ pub fn stream_error_kind(code: &str, message: &str) -> &'static str {
         "rate_limit_error"
     } else if has(&["overloaded", "service_unavailable", "slow_down"]) {
         "overloaded_error"
-    } else if has(&["invalid_api_key", "authentication"]) {
-        "authentication_error"
-    } else if has(&["permission"]) {
-        "permission_error"
-    } else if has(&["invalid_request", "invalid_prompt"]) {
-        "invalid_request_error"
     } else if code.is_empty() && lower.contains("rate limit") {
         "rate_limit_error"
     } else if code.is_empty() && lower.contains("overloaded") {
@@ -211,7 +237,10 @@ impl AppError {
                     }
                     _ => StatusCode::BAD_GATEWAY,
                 };
-                Self::upstream(status, format!("upstream_error: {message}"))
+                Self::upstream(
+                    status,
+                    describe_upstream_error("upstream_error", code, message),
+                )
             },
             |overflow| Self::ContextOverflow(overflow.anthropic_message()),
         )

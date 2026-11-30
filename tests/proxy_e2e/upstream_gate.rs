@@ -63,6 +63,34 @@ async fn a_429_that_outlasts_the_retries_is_reported_as_a_rate_limit() {
 }
 
 #[tokio::test]
+async fn a_429_that_says_the_quota_is_spent_is_not_retried() {
+    let (upstream_addr, upstream) = start_fake_upstream().await;
+    *upstream.canned_error.lock().await = Some((
+        StatusCode::TOO_MANY_REQUESTS,
+        r#"{"error":{"message":"You exceeded your current quota","type":"requests","code":"insufficient_quota"}}"#
+            .into(),
+    ));
+    let mut config = (*make_proxy_config(upstream_addr)).clone();
+    config.rate_limit_retries = 3;
+    let proxy_addr = start_proxy(Arc::new(config)).await;
+
+    let res = post_small(proxy_addr).await;
+
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(res.headers()["x-should-retry"], "false");
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "rate_limit_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("exceeded your current quota")
+    );
+    // No retry: the quota does not come back by waiting.
+    assert_eq!(*upstream.request_count.lock().await, 1);
+}
+
+#[tokio::test]
 async fn only_a_429_is_retried() {
     let (upstream_addr, upstream) = start_fake_upstream().await;
     *upstream.canned_error.lock().await = Some((

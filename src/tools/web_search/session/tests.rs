@@ -296,3 +296,26 @@ async fn the_context_carries_the_session_and_the_request() {
     assert_eq!(ctx.searches, 1);
     assert_eq!(ctx.ok_streak, 1);
 }
+
+#[tokio::test]
+async fn a_202_with_no_results_is_a_block_even_without_a_challenge_form() {
+    let engine = FakeEngine::start_with(202, "").await;
+    let error = run(&engine).await.expect_err("soft block");
+    assert!(error.blocked);
+    assert_eq!(error.report.expect("report").status, Some(202));
+}
+
+#[tokio::test]
+async fn an_anomaly_page_without_a_challenge_form_is_a_block() {
+    let page = r#"<html><body><div class="anomaly-modal__title">bots</div></body></html>"#;
+    let engine = FakeEngine::start_with(200, page).await;
+    let error = run(&engine).await.expect_err("soft block");
+    assert!(error.blocked);
+}
+
+#[tokio::test]
+async fn a_200_with_no_results_is_an_empty_search_not_a_block() {
+    let engine = FakeEngine::start_with(200, "<html><body>No results.</body></html>").await;
+    let searched = run(&engine).await.expect("empty search");
+    assert!(searched.hits.is_empty());
+}

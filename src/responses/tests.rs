@@ -169,3 +169,26 @@ fn a_normal_terminal_event_is_unaffected_by_the_defaults() {
     assert_eq!(response.model, "gpt-4o");
     assert!(response.output.is_empty());
 }
+
+#[test]
+fn a_terminal_response_without_id_object_or_created_at_still_parses() {
+    let failed: ResponsesResponse = serde_json::from_value(serde_json::json!({
+        "status": "failed",
+        "error": {"code": "context_length_exceeded", "message": "too long"},
+    }))
+    .expect("tolerated");
+    assert_eq!(failed.status, "failed");
+    assert!(failed.id.is_empty());
+    assert_eq!(failed.created_at, 0);
+
+    let nulls: ResponsesResponse = serde_json::from_value(serde_json::json!({
+        "id": null, "object": null, "created_at": null, "status": "completed",
+    }))
+    .expect("nulls tolerated");
+    assert_eq!(nulls.status, "completed");
+}
+
+#[test]
+fn a_response_with_no_status_is_still_rejected() {
+    assert!(serde_json::from_value::<ResponsesResponse>(serde_json::json!({"id": "r"})).is_err());
+}

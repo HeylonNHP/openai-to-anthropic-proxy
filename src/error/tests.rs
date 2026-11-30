@@ -132,8 +132,10 @@ fn a_stream_error_code_maps_to_the_matching_anthropic_type() {
         ("insufficient_quota", "", "rate_limit_error"),
         ("server_is_overloaded", "", "overloaded_error"),
         ("service_unavailable", "", "overloaded_error"),
-        ("invalid_api_key", "", "authentication_error"),
-        ("invalid_request_error", "", "invalid_request_error"),
+        // The proxy's own credentials or request: never the client's to fix.
+        ("invalid_api_key", "", "api_error"),
+        ("permission_denied", "", "api_error"),
+        ("invalid_request_error", "", "api_error"),
         ("server_error", "", "api_error"),
         ("", "boom", "api_error"),
         ("", "Rate limit reached", "rate_limit_error"),
@@ -328,4 +330,44 @@ fn a_transient_failure_leaves_the_retry_decision_to_the_client() {
     assert_eq!(should_retry(upstream(503)), None);
     assert_eq!(should_retry(upstream(529)), None);
     assert_eq!(should_retry(upstream(400)), None);
+}
+
+// ─── Retry-After can never panic ─────────────────────────────────────────────
+
+#[test]
+fn an_enormous_retry_after_is_capped_not_a_panic() {
+    for (name, value) in [
+        ("retry-after", "1e30"),
+        ("retry-after", "99999999999999999999999"),
+        ("retry-after-ms", "1e300"),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert(name, value.parse().unwrap());
+        assert_eq!(
+            parse_retry_after(&headers),
+            Some(MAX_RETRY_AFTER),
+            "{name}: {value}"
+        );
+    }
+}
+
+// ─── a spent quota is never retried, whichever field carries it ──────────────
+
+#[test]
+fn a_spent_quota_named_only_by_its_code_is_still_not_retried() {
+    let failure = AppError::reported_failure("insufficient_quota", "You exceeded your quota");
+    assert_eq!(should_retry(failure).as_deref(), Some("false"));
+}
+
+#[test]
+fn an_http_429_whose_code_says_the_quota_is_spent_is_not_retried() {
+    let body = r#"{"error":{"message":"You exceeded your quota","type":"requests","code":"insufficient_quota"}}"#;
+    let err = crate::proxy::map_upstream_error(StatusCode::TOO_MANY_REQUESTS, body);
+    assert_eq!(should_retry(err).as_deref(), Some("false"));
+}
+
+#[test]
+fn an_ordinary_rate_limit_is_still_retried() {
+    let failure = AppError::reported_failure("rate_limit_exceeded", "slow down");
+    assert_eq!(should_retry(failure), None);
 }

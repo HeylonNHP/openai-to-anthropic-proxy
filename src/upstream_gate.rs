@@ -32,6 +32,27 @@ use reqwest::header::HeaderMap;
 use reqwest::{RequestBuilder, StatusCode};
 use tokio::sync::Semaphore;
 
+/// Read a `429`'s body to see whether it says the quota is spent
+/// (`insufficient_quota`), and give the response back readable again.
+///
+/// The body is read through to the end, so the response is rebuilt from the
+/// bytes. `content-encoding` and `content-length` are dropped from it, as the
+/// bytes are already decoded.
+async fn read_quota_verdict(
+    response: reqwest::Response,
+) -> Result<(reqwest::Response, bool), reqwest::Error> {
+    let status = response.status();
+    let mut headers = response.headers().clone();
+    let body = response.bytes().await?;
+    let spent = crate::error::says_quota_spent(&String::from_utf8_lossy(&body));
+    headers.remove(reqwest::header::CONTENT_ENCODING);
+    headers.remove(reqwest::header::CONTENT_LENGTH);
+    let mut rebuilt = axum::http::Response::new(body);
+    *rebuilt.status_mut() = status;
+    *rebuilt.headers_mut() = headers;
+    Ok((reqwest::Response::from(rebuilt), spent))
+}
+
 /// The wait before the first retry; each further retry doubles it.
 const BACKOFF_BASE: Duration = Duration::from_millis(500);
 
@@ -102,6 +123,15 @@ impl UpstreamGate {
                     _slot: permit,
                 });
             };
+            // A 429 that says the quota is spent is not cleared by waiting:
+            // hand it straight on instead of sleeping through the retries.
+            let (response, quota_spent) = read_quota_verdict(response).await?;
+            if quota_spent {
+                return Ok(GatedResponse {
+                    inner: response,
+                    _slot: permit,
+                });
+            }
             let wait = backoff(
                 attempt,
                 crate::error::parse_retry_after(response.headers()),

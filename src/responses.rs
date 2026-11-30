@@ -389,9 +389,17 @@ pub enum ToolChoice {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResponsesResponse {
+    /// `id`, `object` and `created_at` are tolerated when missing or null, for
+    /// the reason `model` is (below): a `response.failed` that a gateway sends
+    /// without them must still reach the client with its real error, not be
+    /// dropped and replaced by "stream ended before a terminal event", which
+    /// would stop a context overflow from making Claude Code compact.
+    #[serde(default, deserialize_with = "crate::anthropic::tolerant_text")]
     pub id: String,
     /// Always `"response"`.
+    #[serde(default, deserialize_with = "crate::anthropic::tolerant_text")]
     pub object: String,
+    #[serde(default, deserialize_with = "tolerant_created_at")]
     pub created_at: i64,
     /// `"completed" | "incomplete" | "failed" | "in_progress" | "queued" | "cancelled"`.
     ///
@@ -417,6 +425,14 @@ pub struct ResponsesResponse {
     pub error: Option<ResponsesError>,
     #[serde(default)]
     pub incomplete_details: Option<IncompleteDetails>,
+}
+
+/// Accept a `created_at` number, an explicit `null` or an absent key (0).
+fn tolerant_created_at<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<i64>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Accept an `output` array, an explicit `null` (→ empty), or an absent

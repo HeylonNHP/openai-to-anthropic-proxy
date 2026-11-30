@@ -2242,7 +2242,10 @@ pub(crate) fn map_upstream_error(status: StatusCode, body: &str) -> AppError {
     } else {
         env.kind.as_str()
     };
-    AppError::upstream(status, format!("{kind}: {}", env.message))
+    AppError::upstream(
+        status,
+        crate::error::describe_upstream_error(kind, &env.code, &env.message),
+    )
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────

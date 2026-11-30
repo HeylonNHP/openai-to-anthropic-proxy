@@ -83,8 +83,15 @@ where
     );
     let mut items = Items::default();
     let result = read(&mut events, out, &mut translator, &mut items).await;
-    // Close whatever is open, on success and failure alike.
-    let closing = translator.close_blocks();
+    // Close whatever is open, on success and failure alike. After a failure a
+    // client tool call that was still receiving its arguments stays open:
+    // Claude Code runs the calls that were closed before an error, and this
+    // one would run on a fragment.
+    let closing = if result.is_err() {
+        translator.close_blocks_after_error()
+    } else {
+        translator.close_blocks()
+    };
     out.send_live(closing, translator.next_index());
     let signals = StopSignals {
         refused: translator.refused(),

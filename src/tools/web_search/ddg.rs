@@ -271,7 +271,6 @@ pub async fn search(
     report.set_body(&html, elapsed());
 
     if !status.is_success() {
-        // DuckDuckGo answers a flagged client with a 202 and no results.
         return Err(SearchError::blocked(
             format!(
                 "the search engine returned {status} (it may be rate-limiting or challenging this IP)"
@@ -284,6 +283,18 @@ pub async fn search(
     if page.challenged {
         return Err(SearchError::blocked(
             "the search engine returned a bot challenge (CAPTCHA)".to_owned(),
+            report,
+        ));
+    }
+    // A flagged client is answered with a 202 (a 2xx, so it passed the check
+    // above). With no results it is a soft block, not an empty search: a
+    // genuine "no results" page is a 200. The same goes for a page that carries
+    // the anomaly marker without the `#challenge-form` the parser looks for.
+    if page.hits.is_empty() && (status.as_u16() == 202 || html.contains("anomaly-modal")) {
+        return Err(SearchError::blocked(
+            format!(
+                "the search engine returned {status} with no results (it is probably challenging this IP)"
+            ),
             report,
         ));
     }

@@ -1650,3 +1650,34 @@ fn a_message_opened_early_is_not_opened_again() {
         "{rest:?}"
     );
 }
+
+/// The server-tool loop closes a run's blocks with `close_blocks_after_error`
+/// when the run failed: a call still receiving its arguments stays open,
+/// where a normal close would send it with a repaired fragment.
+#[test]
+fn a_failed_run_leaves_the_unfinished_call_open() {
+    let feed = |t: &mut StreamTranslator| {
+        let _ = t.feed_event(&function_call_added(0, "call_1", "get_weather"));
+        let _ = t.feed_event(&function_call_args_delta(0, r#"{"loc"#));
+    };
+    let stops = |events: &[StreamEvent]| {
+        events
+            .iter()
+            .filter(|e| matches!(e, StreamEvent::ContentBlockStop { .. }))
+            .count()
+    };
+
+    let mut failed = continuation(2);
+    feed(&mut failed);
+    let closing = failed.close_blocks_after_error();
+    assert_eq!(stops(&closing), 0, "left open, got {closing:?}");
+    assert!(failed.close_blocks_after_error().is_empty(), "idempotent");
+
+    let mut finished = continuation(2);
+    feed(&mut finished);
+    assert_eq!(
+        stops(&finished.close_blocks()),
+        1,
+        "a normal close sends it"
+    );
+}

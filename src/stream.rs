@@ -277,6 +277,17 @@ impl StreamTranslator {
         events
     }
 
+    /// [`Self::close_blocks`] for a run that failed: a client tool call whose
+    /// arguments had not all arrived is left open, not sent on a guess (see
+    /// [`Self::finalize_after_error`]). Idempotent.
+    pub fn close_blocks_after_error(&mut self) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        if !self.finished {
+            self.finalize_after_error(&mut events);
+        }
+        events
+    }
+
     /// Feed one upstream event. Returns the Anthropic events it produces.
     /// The translator is tolerant: events that lack expected fields are
     /// treated as no-ops, and a terminal `Completed`/`Incomplete` event
