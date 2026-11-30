@@ -179,25 +179,48 @@ pub fn block_events(index: u32, block: ResponseContentBlock) -> Vec<StreamEvent>
         ResponseContentBlock::Raw(v) => {
             // The tools' own blocks. `untagged` on the target enum emits the
             // Value verbatim, so this is a plain move.
-            events.push(StreamEvent::ContentBlockStart {
-                index,
-                content_block: ContentBlockKind::Raw(v),
-            });
-            events.push(StreamEvent::ContentBlockStop { index });
+            events.extend(whole_block_events(index, v));
         }
         other => {
             // Pre-existing opaque blocks (`server_tool_use`,
-            // `web_search_tool_result`) also arrive whole: the real streaming
-            // translator emits start+stop with no delta for them
-            // (`emit_server_tool_use` / `emit_pending_web_search_results`).
+            // `web_search_tool_result`) also arrive whole.
             let v = serde_json::to_value(&other).unwrap_or(Value::Null);
-            events.push(StreamEvent::ContentBlockStart {
-                index,
-                content_block: ContentBlockKind::Raw(v),
-            });
-            events.push(StreamEvent::ContentBlockStop { index });
+            events.extend(whole_block_events(index, v));
         }
     }
+    events
+}
+
+/// The events for a block that is complete when it is sent: start, stop, and
+/// for a `server_tool_use` its input in between.
+///
+/// Anthropic streams a `server_tool_use` with an EMPTY `input` and then the
+/// real one as an `input_json_delta`, and Claude Code stores the block with
+/// `input: ""` the moment it starts and builds it only from those deltas: an
+/// input carried whole in the start event is replaced by the empty string.
+/// So the input is split off the start event and sent as the one delta.
+#[must_use]
+pub(crate) fn whole_block_events(index: u32, mut block: Value) -> Vec<StreamEvent> {
+    let input = if block.get("type").and_then(Value::as_str) == Some("server_tool_use") {
+        block
+            .get_mut("input")
+            .map(|input| std::mem::replace(input, Value::Object(serde_json::Map::new())))
+    } else {
+        None
+    };
+    let mut events = vec![StreamEvent::ContentBlockStart {
+        index,
+        content_block: ContentBlockKind::Raw(block),
+    }];
+    if let Some(input) = input {
+        events.push(StreamEvent::ContentBlockDelta {
+            index,
+            delta: ContentDelta::InputJsonDelta {
+                partial_json: input.to_string(),
+            },
+        });
+    }
+    events.push(StreamEvent::ContentBlockStop { index });
     events
 }
 

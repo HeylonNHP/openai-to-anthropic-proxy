@@ -1581,6 +1581,7 @@ async fn advisor_stream_true_emits_sse() {
     // The advisor Raw blocks arrive whole (start + stop, no delta), and the
     // final message_delta carries stop_reason + usage.iterations[].
     let mut deltas = 0usize;
+    let mut input_deltas = 0usize;
     let mut raw_starts = Vec::new();
     for e in &events {
         let Some(data) = e.lines().find_map(|l| l.strip_prefix("data: ")) else {
@@ -1594,7 +1595,13 @@ async fn advisor_stream_true_emits_sse() {
                     raw_starts.push(t.to_owned());
                 }
             }
-            "content_block_delta" => deltas += 1,
+            "content_block_delta" => {
+                if v["delta"]["type"] == "input_json_delta" {
+                    input_deltas += 1;
+                } else {
+                    deltas += 1;
+                }
+            }
             "message_delta" => {
                 assert_eq!(v["delta"]["stop_reason"], "end_turn");
                 let iterations = v["usage"]["iterations"].as_array().unwrap();
@@ -1613,6 +1620,10 @@ async fn advisor_stream_true_emits_sse() {
         "the pair arrives in one message_start … message_stop"
     );
     assert_eq!(deltas, 1, "only the final executor text gets a delta");
+    assert_eq!(
+        input_deltas, 1,
+        "the advisor's server_tool_use input is sent as a delta"
+    );
 
     let sent = upstream.received_all.lock().await.clone();
     assert_eq!(sent.len(), 3);

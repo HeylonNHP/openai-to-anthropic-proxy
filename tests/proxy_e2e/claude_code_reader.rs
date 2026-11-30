@@ -68,7 +68,14 @@ fn assemble(frames: &[(String, Value)]) -> Vec<Value> {
                 assert!(open.is_none(), "a block starts while another is open");
                 let index = data["index"].as_u64().expect("index") as usize;
                 assert_eq!(index, blocks.len(), "block indexes are sequential");
-                blocks.push(data["content_block"].clone());
+                let mut block = data["content_block"].clone();
+                // Claude Code stores a `server_tool_use` with `input: ""` and
+                // builds the input only from `input_json_delta`s, so whatever
+                // input the start event carries is lost.
+                if block["type"] == "server_tool_use" {
+                    block["input"] = Value::Null;
+                }
+                blocks.push(block);
                 partial.clear();
                 open = Some(index);
             }
@@ -95,6 +102,7 @@ fn assemble(frames: &[(String, Value)]) -> Vec<Value> {
                 if !partial.is_empty() {
                     blocks[index]["input"] = serde_json::from_str(&partial).expect("input JSON");
                 }
+                // Nothing delivered: the input stays empty, as in Claude Code.
             }
             _ => {}
         }

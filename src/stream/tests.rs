@@ -1025,7 +1025,7 @@ fn web_search_call_emits_server_tool_use_and_result_blocks() {
     // deferred until the message content with its `url_citation`
     // annotations completes (Airia streams those after the call item).
     let evs = t.feed_event(&web_search_call_added(0));
-    assert_eq!(evs.len(), 2, "expected server_tool_use start+stop");
+    assert_eq!(evs.len(), 3, "expected server_tool_use start, input, stop");
     let use_id = match &evs[0] {
         StreamEvent::ContentBlockStart {
             content_block: ContentBlockKind::ServerToolUse { name, id, .. },
@@ -1040,7 +1040,22 @@ fn web_search_call_emits_server_tool_use_and_result_blocks() {
         crate::server_tool_id::is_server_tool_id(&use_id),
         "server_tool_use id must match Anthropic's pattern: {use_id}"
     );
-    assert!(matches!(&evs[1], StreamEvent::ContentBlockStop { .. }));
+    // Claude Code builds the input from deltas only, so it is not in the start.
+    assert!(matches!(
+        &evs[0],
+        StreamEvent::ContentBlockStart {
+            content_block: ContentBlockKind::ServerToolUse { input, .. },
+            ..
+        } if input == &serde_json::json!({})
+    ));
+    assert!(matches!(
+        &evs[1],
+        StreamEvent::ContentBlockDelta {
+            delta: ContentDelta::InputJsonDelta { partial_json },
+            ..
+        } if partial_json.contains("query")
+    ));
+    assert!(matches!(&evs[2], StreamEvent::ContentBlockStop { .. }));
 
     // Message completes carrying a url_citation annotation; the
     // terminal Completed event flushes the deferred web_search_tool_result
@@ -1222,7 +1237,7 @@ fn web_search_function_call_emits_blocks_then_tool_use() {
     // matching web_search_tool_result is deferred until the message
     // content completes.
     let evs = t.feed_event(&function_call_added(0, "call_ws", "WebSearch"));
-    assert_eq!(evs.len(), 3, "expected server_tool_use + tool_use start");
+    assert_eq!(evs.len(), 4, "expected server_tool_use + tool_use start");
     assert!(matches!(
         &evs[0],
         StreamEvent::ContentBlockStart {
@@ -1230,9 +1245,16 @@ fn web_search_function_call_emits_blocks_then_tool_use() {
             ..
         }
     ));
-    assert!(matches!(&evs[1], StreamEvent::ContentBlockStop { .. }));
     assert!(matches!(
-        &evs[2],
+        &evs[1],
+        StreamEvent::ContentBlockDelta {
+            delta: ContentDelta::InputJsonDelta { .. },
+            ..
+        }
+    ));
+    assert!(matches!(&evs[2], StreamEvent::ContentBlockStop { .. }));
+    assert!(matches!(
+        &evs[3],
         StreamEvent::ContentBlockStart {
             content_block: ContentBlockKind::ToolUse { name, .. },
             ..

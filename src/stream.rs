@@ -1111,12 +1111,21 @@ impl StreamTranslator {
         self.pending_web_search_ids.push(tool_use_id.clone());
 
         let index = self.allocate_index();
+        // Opened with an empty input, the input following as a delta: the way
+        // Anthropic streams it, and the only way Claude Code keeps it (see
+        // `tools::advisor::sse::whole_block_events`).
         events.push(StreamEvent::ContentBlockStart {
             index,
             content_block: ContentBlockKind::ServerToolUse {
                 id: tool_use_id,
                 name: "web_search".to_string(),
-                input: serde_json::json!({"query": "Web search"}),
+                input: serde_json::json!({}),
+            },
+        });
+        events.push(StreamEvent::ContentBlockDelta {
+            index,
+            delta: ContentDelta::InputJsonDelta {
+                partial_json: serde_json::json!({"query": "Web search"}).to_string(),
             },
         });
         events.push(StreamEvent::ContentBlockStop { index });

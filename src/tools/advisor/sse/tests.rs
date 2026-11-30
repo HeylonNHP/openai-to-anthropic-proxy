@@ -175,8 +175,9 @@ fn text_plus_raw_advisor_pair_has_contiguous_indices_and_no_raw_deltas() {
             "content_block_start",
             "content_block_delta",
             "content_block_stop",
-            // index 1: server_tool_use (whole, no delta)
+            // index 1: server_tool_use (its input as one delta)
             "content_block_start",
+            "content_block_delta",
             "content_block_stop",
             // index 2: advisor_tool_result (whole, no delta)
             "content_block_start",
@@ -189,11 +190,11 @@ fn text_plus_raw_advisor_pair_has_contiguous_indices_and_no_raw_deltas() {
             "message_stop",
         ]
     );
-    assert_eq!(indices(&events), vec![0, 0, 0, 1, 1, 2, 2, 3, 3, 3]);
+    assert_eq!(indices(&events), vec![0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 3]);
     assert_terminal_sequence(&events);
 
     // The two Raw blocks are emitted verbatim, with their own `type`.
-    for (pos, expected) in [(4, &use_block), (6, &result_block)] {
+    for (pos, expected) in [(4, &use_block), (7, &result_block)] {
         match &events[pos] {
             StreamEvent::ContentBlockStart { content_block, .. } => {
                 assert_eq!(serde_json::to_value(content_block).unwrap(), *expected);
@@ -205,13 +206,21 @@ fn text_plus_raw_advisor_pair_has_contiguous_indices_and_no_raw_deltas() {
             _ => panic!("expected content_block_start at {pos}"),
         }
     }
-    // No delta for either Raw block.
-    assert!(
-        !events
+    // The `server_tool_use` input is its one delta; the result has none.
+    let deltas_at = |wanted: u32| {
+        events
             .iter()
-            .any(|ev| matches!(ev, StreamEvent::ContentBlockDelta { index: 1 | 2, .. })),
-        "an opaque advisor block must arrive whole"
+            .filter(
+                |ev| matches!(ev, StreamEvent::ContentBlockDelta { index, .. } if *index == wanted),
+            )
+            .count()
+    };
+    assert_eq!(
+        deltas_at(1),
+        1,
+        "the server_tool_use input is sent as a delta"
     );
+    assert_eq!(deltas_at(2), 0, "an opaque result block arrives whole");
     // The id pair is intact end-to-end.
     let encoded = serde_json::to_string(&events).unwrap();
     assert!(encoded.contains(&id));
@@ -370,4 +379,59 @@ fn empty_content_still_emits_a_complete_message() {
     );
     assert!(indices(&events).is_empty());
     assert_terminal_sequence(&events);
+}
+
+// ── a complete server_tool_use is streamed the way Claude Code keeps it ──
+
+#[test]
+fn a_server_tool_use_input_is_sent_as_a_delta_not_in_the_start() {
+    let block = serde_json::json!({
+        "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+        "input": {"query": "rust lints"},
+    });
+    let events = whole_block_events(3, block);
+
+    assert_eq!(
+        variants(&events),
+        [
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop"
+        ]
+    );
+    let start = serde_json::to_value(&events[0]).unwrap();
+    assert_eq!(start["content_block"]["input"], serde_json::json!({}));
+    assert_eq!(start["content_block"]["id"], "srvtoolu_1");
+    let delta = serde_json::to_value(&events[1]).unwrap();
+    assert_eq!(delta["index"], 3);
+    assert_eq!(delta["delta"]["type"], "input_json_delta");
+    let sent: serde_json::Value =
+        serde_json::from_str(delta["delta"]["partial_json"].as_str().unwrap()).unwrap();
+    assert_eq!(sent, serde_json::json!({"query": "rust lints"}));
+}
+
+#[test]
+fn an_empty_server_tool_use_input_is_still_sent_so_it_parses() {
+    let block = serde_json::json!({
+        "type": "server_tool_use", "id": "srvtoolu_2", "name": "advisor", "input": {},
+    });
+    let events = whole_block_events(0, block);
+
+    let delta = serde_json::to_value(&events[1]).unwrap();
+    assert_eq!(delta["delta"]["partial_json"], "{}");
+}
+
+#[test]
+fn other_blocks_are_sent_whole_with_no_delta() {
+    let result = serde_json::json!({
+        "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [],
+    });
+    let events = whole_block_events(1, result.clone());
+
+    assert_eq!(
+        variants(&events),
+        ["content_block_start", "content_block_stop"]
+    );
+    let start = serde_json::to_value(&events[0]).unwrap();
+    assert_eq!(start["content_block"], result);
 }

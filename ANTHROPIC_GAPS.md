@@ -936,7 +936,7 @@ written. Nothing was run against a live upstream.
     whether the client serialises a message before `message_delta` updates it.
   - Severity: low.
 
-- [ ] **I12. On the streaming path the `server_tool_use` input arrives as `""` → `{}`**
+- [x] **I12. On the streaming path the `server_tool_use` input arrives as `""` → `{}`**
   - Where: `src/stream.rs:1070-1090` — the start event carries
     `input: {"query": "Web search"}` then an immediate `content_block_stop`,
     with no `input_json_delta`; the buffered path keeps the object
@@ -956,6 +956,12 @@ written. Nothing was run against a live upstream.
   - Fix: follow `content_block_start` with one `input_json_delta` carrying
     the JSON (the same buffered single-delta pattern as H4), or accept `{}`
     and fold the observation into G2.
+  - Fixed: every streamed `server_tool_use` (the proxy-served tools through
+    `whole_block_events` in `src/tools/advisor/sse.rs`, and the plain
+    translator in `src/stream.rs`) is opened with an empty `input` and its
+    input follows as one `input_json_delta`. The Claude Code reader in
+    `tests/proxy_e2e/claude_code_reader.rs` rebuilds the input from deltas
+    only, as the client does.
   - Severity: medium-low.
 
 - [ ] **I13. `message_start.usage.input_tokens` is 0 on virtually every streamed turn**
@@ -1200,11 +1206,13 @@ proof. Whether an upstream rejects a given shape was not tested.
   - Fix: strip a leading system block that starts with `x-anthropic-billing-header:`.
   - Severity: low.
 
-- [ ] **J10. The `server_tool_use` start-block input never reaches the client** (refines G2/G8)
+- [x] **J10. The `server_tool_use` start-block input never reaches the client** (refines G2/G8)
   - Claude Code discards a start block's `input` and rebuilds it from
     `input_json_delta`. The proxy puts `{"query":"Web search"}` in the start
     block and sends no delta, so the client stores `{}`. The result block is
     also sent after the text, not straight after the use.
+  - Fixed with I12: the input is now sent as an `input_json_delta`. The
+    result-after-text ordering is unchanged.
   - Severity: low.
 
 - [ ] **J11. `message_delta` without a `stop_reason` is not tolerated** (refines H3)
