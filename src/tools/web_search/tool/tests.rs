@@ -4,12 +4,16 @@ use crate::tools::web_search::backend::PageText;
 use crate::tools::web_search::compact::{CompactRequest, Compactor};
 use crate::tools::web_search::ddg::SearchHit;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{Notify, mpsc};
 
 /// A scripted world: queries map to hits (or an error); every page is fine.
 #[derive(Default)]
 struct Fake {
     searches: HashMap<String, Result<Vec<SearchHit>, String>>,
+    /// When set, a page is not returned until this is notified.
+    page_gate: Option<Arc<Notify>>,
 }
 
 impl Compactor for Fake {
@@ -27,6 +31,9 @@ impl Backend for Fake {
     }
 
     async fn fetch_page(&self, url: &str) -> Result<PageText, String> {
+        if let Some(gate) = &self.page_gate {
+            gate.notified().await;
+        }
         Ok(PageText {
             final_url: url.to_owned(),
             title: None,
@@ -272,4 +279,122 @@ async fn without_max_uses_the_search_tool_is_never_exhausted() {
     let mut tool = tool(Fake::default());
     tool.answer(&call(r#"{"queries":["a","b","c"]}"#)).await;
     assert!(!tool.exhausted());
+}
+
+// ── results sent before the pages are fetched ──
+
+/// The client has its results as soon as the searches are done: while the
+/// pages are still being fetched, not after.
+#[tokio::test]
+async fn the_clients_results_are_sent_before_any_page_is_fetched() {
+    let gate = Arc::new(Notify::new());
+    let mut fake = Fake {
+        page_gate: Some(gate.clone()),
+        ..Fake::default()
+    };
+    fake.searches
+        .insert("a".into(), Ok(vec![hit("https://a.test/1")]));
+    let mut tool = tool(fake);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let early = EarlyBlocks::new(tx);
+
+    let the_call = call(r#"{"queries":["a"]}"#);
+    let answering = tool.answer_with(&the_call, Some(&early));
+    tokio::pin!(answering);
+    let sent = tokio::select! {
+        blocks = rx.recv() => blocks.expect("early blocks"),
+        _ = &mut answering => panic!("the call finished before it sent anything"),
+    };
+
+    // The pair for the query, with the hit and no page text.
+    assert_eq!(sent.len(), 2);
+    let (use_block, result) = (raw(&sent[0]), raw(&sent[1]));
+    assert_eq!(use_block["type"], "server_tool_use");
+    assert_eq!(use_block["input"]["query"], "a");
+    assert_eq!(result["type"], "web_search_tool_result");
+    assert_eq!(result["tool_use_id"], use_block["id"]);
+    let hit_block = &result["content"][0];
+    assert_eq!(hit_block["url"], "https://a.test/1");
+    assert_eq!(hit_block["title"], "title of https://a.test/1");
+    let replayed =
+        crate::tools::web_search::history::decode(hit_block["encrypted_content"].as_str().unwrap())
+            .expect("a blob the proxy wrote");
+    assert!(replayed.contains("snip"), "{replayed}");
+    assert!(
+        !replayed.contains("text of"),
+        "no page text yet: {replayed}"
+    );
+
+    // The page is still being fetched.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut answering)
+            .await
+            .is_err(),
+        "the call should still be waiting for its page"
+    );
+
+    // Once the page arrives the executor model reads it, and the client is
+    // not sent the pair a second time.
+    gate.notify_one();
+    let answer = answering.await;
+    assert!(
+        answer.served.blocks.is_empty(),
+        "{:?}",
+        answer.served.blocks
+    );
+    assert!(answer.served.output.contains("text of https://a.test/1"));
+}
+
+/// A search that failed is sent early as an error result, and still reported.
+#[tokio::test]
+async fn a_failed_search_is_sent_early_as_an_error_result() {
+    let mut fake = Fake::default();
+    fake.searches
+        .insert("blocked".into(), Err("bot challenge".into()));
+    let mut tool = tool(fake);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let early = EarlyBlocks::new(tx);
+
+    let the_call = call(r#"{"queries":["blocked"]}"#);
+    let answer = tool.answer_with(&the_call, Some(&early)).await;
+
+    let sent = rx.try_recv().expect("early blocks");
+    assert_eq!(raw(&sent[1])["content"]["error_code"], "unavailable");
+    assert!(answer.served.blocks.is_empty());
+    assert_eq!(answer.failures.len(), 1);
+}
+
+/// Without a way to send early, everything arrives with the call, as before.
+#[tokio::test]
+async fn without_an_early_sink_every_block_comes_with_the_call() {
+    let mut fake = Fake::default();
+    fake.searches
+        .insert("a".into(), Ok(vec![hit("https://a.test/1")]));
+    let mut tool = tool(fake);
+
+    let answer = tool.answer_with(&call(r#"{"queries":["a"]}"#), None).await;
+
+    assert_eq!(answer.served.blocks.len(), 2);
+}
+
+/// Queries refused at `max_uses` are still answered with the call: they have
+/// no search to send early.
+#[tokio::test]
+async fn queries_over_max_uses_still_come_with_the_call() {
+    let mut fake = Fake::default();
+    fake.searches
+        .insert("a".into(), Ok(vec![hit("https://a.test/1")]));
+    let mut tool = tool(fake).with_max_uses(Some(1));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let early = EarlyBlocks::new(tx);
+
+    let the_call = call(r#"{"queries":["a","b"]}"#);
+    let answer = tool.answer_with(&the_call, Some(&early)).await;
+
+    assert_eq!(rx.try_recv().expect("early").len(), 2, "the one that ran");
+    assert_eq!(answer.served.blocks.len(), 2, "the refused pair");
+    assert_eq!(
+        raw(&answer.served.blocks[1])["content"]["error_code"],
+        "max_uses_exceeded"
+    );
 }

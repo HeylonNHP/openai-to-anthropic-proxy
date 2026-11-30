@@ -29,7 +29,7 @@ use crate::config::WebSearchConfig;
 use crate::error::AppError;
 use crate::proxy::Attempt;
 use crate::tools::domains::DomainRules;
-use crate::tools::server_loop::handler::{Call, Served, ServerTool};
+use crate::tools::server_loop::handler::{Call, EarlyBlocks, Served, ServerTool};
 use crate::tools::server_loop::summary::CallSummary;
 use crate::tools::web_fetch::protocol::new_id;
 use crate::tools::web_search::backend::{Backend, LiveBackend};
@@ -129,6 +129,14 @@ impl<B: Backend> WebSearchTool<B> {
 
     /// Answer one call. Performs the searches; touches nothing outside `self`.
     async fn answer(&mut self, call: &Call) -> Answer {
+        self.answer_with(call, None).await
+    }
+
+    /// Answer one call. With `early`, the client's blocks for the searched
+    /// queries are sent as soon as the searches are done, before any page is
+    /// fetched: fetching and summarising pages can take minutes, and the
+    /// client has nothing to show for the search until then.
+    async fn answer_with(&mut self, call: &Call, early: Option<&EarlyBlocks>) -> Answer {
         let queries = parse_queries(&call.arguments);
 
         if run::normalize_queries(&queries, usize::MAX).0.is_empty() {
@@ -152,10 +160,20 @@ impl<B: Backend> WebSearchTool<B> {
         if !refused.is_empty() {
             self.limit_refused = true;
         }
+        let mut sent_early = false;
         let mut report = if to_run.is_empty() {
             run::Report::default()
         } else {
-            run::run(&self.backend, &self.settings, to_run).await
+            let searched = run::search_phase(&self.backend, &self.settings, to_run).await;
+            if let Some(early) = early {
+                let taken = early.send(early_blocks(&searched));
+                tracing::info!(
+                    blocks = taken,
+                    "web_search: results sent to the client before the pages are fetched"
+                );
+                sent_early = taken > 0;
+            }
+            run::fetch_phase(&self.backend, &self.settings, searched).await
         };
         report.dropped_queries = capped;
         self.search_requests = self
@@ -165,18 +183,24 @@ impl<B: Backend> WebSearchTool<B> {
         let mut blocks = Vec::new();
         let mut failures = Vec::new();
         for query in &report.queries {
+            if let Err(error) = &query.outcome {
+                failures.push((query.query.clone(), error.clone()));
+            }
+            // Already with the client when they were sent early.
+            if sent_early {
+                continue;
+            }
             let id = new_id();
             blocks.push(ResponseContentBlock::Raw(protocol::server_tool_use(
                 &id,
                 &query.query,
             )));
-            blocks.push(ResponseContentBlock::Raw(match &query.outcome {
-                Ok(entries) => protocol::search_result(&id, entries),
-                Err(error) => {
-                    failures.push((query.query.clone(), error.clone()));
-                    protocol::error_result(&id, protocol::ERROR_UNAVAILABLE)
-                }
-            }));
+            blocks.push(ResponseContentBlock::Raw(
+                query.outcome.as_ref().map_or_else(
+                    |_| protocol::error_result(&id, protocol::ERROR_UNAVAILABLE),
+                    |entries| protocol::search_result(&id, entries),
+                ),
+            ));
         }
         for query in refused {
             blocks.extend(pair_error(query, protocol::ERROR_MAX_USES_EXCEEDED));
@@ -267,6 +291,19 @@ impl<B: Backend + Send + 'static> ServerTool for WebSearchTool<B> {
         })
     }
 
+    fn serve_early<'a>(
+        &'a mut self,
+        attempt: &'a Attempt,
+        call: &'a Call,
+        early: &'a EarlyBlocks,
+    ) -> BoxFuture<'a, Served> {
+        Box::pin(async move {
+            let answer = self.answer_with(call, Some(early)).await;
+            self.warn_once(attempt, &answer.failures);
+            answer.served
+        })
+    }
+
     /// Once queries have been refused at the client's `max_uses`, further
     /// calls are dropped by the loop rather than refused again: an executor
     /// that ignores the refusal cannot keep the turn alive (which, with
@@ -283,6 +320,23 @@ impl<B: Backend + Send + 'static> ServerTool for WebSearchTool<B> {
                 .web_search_requests = self.search_requests;
         }
     }
+}
+
+/// The client's blocks for what was searched: one pair per query, a result of
+/// the hits (no page text yet) or an error. Sent before the pages are fetched.
+fn early_blocks(searched: &run::Searched) -> Vec<ResponseContentBlock> {
+    let mut blocks = Vec::new();
+    for (query, outcome) in searched.queries.iter().zip(&searched.searches) {
+        let id = new_id();
+        blocks.push(ResponseContentBlock::Raw(protocol::server_tool_use(
+            &id, query,
+        )));
+        blocks.push(ResponseContentBlock::Raw(outcome.as_ref().map_or_else(
+            |_| protocol::error_result(&id, protocol::ERROR_UNAVAILABLE),
+            |hits| protocol::search_result_from_hits(&id, hits),
+        )));
+    }
+    blocks
 }
 
 /// An error pair for a call that could not be served.

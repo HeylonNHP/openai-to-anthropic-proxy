@@ -30,7 +30,7 @@ use crate::responses::{
     OutputTokensDetails, ReasoningSummaryPart, ReasoningTextPart, ResponsesResponse,
     ResponsesUsage,
 };
-use crate::tools::server_loop::handler::{Call, ServerTool};
+use crate::tools::server_loop::handler::{Call, EarlyBlocks, ServerTool};
 use crate::tui::{LogKind, LogLine};
 
 /// What the loop tells a streaming client's response as it goes, and what the
@@ -322,6 +322,10 @@ pub(crate) async fn drive(
     loop {
         // Nobody is listening any more: stop spending upstream calls.
         if !out.client_present() {
+            tracing::info!(
+                round = rounds + 1,
+                "client disconnected before a server-tool round; abandoning the turn"
+            );
             return Err(AppError::Internal(
                 "the client disconnected during a server-tool turn".to_owned(),
             ));
@@ -492,7 +496,29 @@ pub(crate) async fn drive(
                 continue;
             }
             let started = Instant::now();
-            let served = tools[*tool_index].serve(attempt, call).await;
+            tracing::info!(
+                round = rounds + 1,
+                tool = tools[*tool_index].executor_name(),
+                call_id = %call.call_id,
+                "→ serving server-tool call"
+            );
+            let served = serve_call(
+                &mut *tools[*tool_index],
+                attempt,
+                call,
+                &mut out,
+                &mut prefix_blocks,
+            )
+            .await?;
+            tracing::info!(
+                round = rounds + 1,
+                tool = tools[*tool_index].executor_name(),
+                call_id = %call.call_id,
+                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                blocks = served.blocks.len(),
+                output_chars = served.output.chars().count(),
+                "← served server-tool call; the result goes back to the executor"
+            );
             // The call the client never sees: show it in the request log, so
             // a turn that fetched pages is not a turn that did nothing.
             attempt.state.output.emit(LogLine {
@@ -537,6 +563,55 @@ pub(crate) async fn drive(
             }
         }
         last_good = Some((without_output(&resp), signals));
+    }
+}
+
+/// Serve one call. A streaming client is sent whatever the tool finishes
+/// early while the call is still running, and a client that goes away during
+/// the call ends the turn at once instead of after the tool is done.
+async fn serve_call(
+    tool: &mut dyn ServerTool,
+    attempt: &Attempt,
+    call: &Call,
+    out: &mut Emitter<'_>,
+    prefix_blocks: &mut Vec<ResponseContentBlock>,
+) -> Result<crate::tools::server_loop::handler::Served, AppError> {
+    if !out.is_live() {
+        return Ok(tool.serve(attempt, call).await);
+    }
+    let (early_tx, mut early_rx) = tokio::sync::mpsc::unbounded_channel();
+    let early = EarlyBlocks::new(early_tx);
+    let mut served = std::pin::pin!(tool.serve_early(attempt, call, &early));
+    loop {
+        tokio::select! {
+            biased;
+            Some(blocks) = early_rx.recv() => {
+                tracing::info!(
+                    call_id = %call.call_id,
+                    blocks = blocks.len(),
+                    "sending the client blocks the tool finished early"
+                );
+                prefix_blocks.extend(blocks);
+                out.flush(prefix_blocks);
+            }
+            result = &mut served => {
+                // Anything sent just before the call finished.
+                while let Ok(blocks) = early_rx.try_recv() {
+                    prefix_blocks.extend(blocks);
+                    out.flush(prefix_blocks);
+                }
+                return Ok(result);
+            }
+            () = out.closed() => {
+                tracing::info!(
+                    call_id = %call.call_id,
+                    "client disconnected while a server tool was working; cancelling the call"
+                );
+                return Err(AppError::Internal(
+                    "the client disconnected during a server-tool turn".to_owned(),
+                ));
+            }
+        }
     }
 }
 

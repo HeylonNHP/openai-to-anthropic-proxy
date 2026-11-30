@@ -114,15 +114,40 @@ pub fn normalize_queries(raw: &[String], max: usize) -> (Vec<String>, usize) {
     (kept, dropped)
 }
 
-/// Run one tool call's queries.
+/// What the searches themselves found, before any page is fetched.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Searched {
+    /// The queries that were searched, in order.
+    pub queries: Vec<String>,
+    /// Each query's hits, or why its search failed (same order).
+    pub searches: Vec<Result<Vec<SearchHit>, String>>,
+    /// Queries the model asked for beyond `max_queries`.
+    pub dropped_queries: usize,
+}
+
+/// Run one tool call's queries, both phases back to back. The tool runs the
+/// phases itself (it sends the client the search results in between); this is
+/// the whole run for the tests.
+#[cfg(test)]
 pub async fn run<B: Backend>(
     backend: &B,
     settings: &RunSettings,
     raw_queries: &[String],
 ) -> Report {
+    let searched = search_phase(backend, settings, raw_queries).await;
+    fetch_phase(backend, settings, searched).await
+}
+
+/// Phase 1: search every query. Quick (a second or two each), and enough to
+/// tell the client what was found.
+pub async fn search_phase<B: Backend>(
+    backend: &B,
+    settings: &RunSettings,
+    raw_queries: &[String],
+) -> Searched {
+    let started = std::time::Instant::now();
     let (queries, dropped_queries) = normalize_queries(raw_queries, settings.max_queries);
 
-    // Phase 1: search.
     let searches: Vec<Result<Vec<SearchHit>, String>> =
         stream::iter(queries.clone().into_iter().enumerate())
             .map(|(index, query)| async move {
@@ -141,7 +166,35 @@ pub async fn run<B: Backend>(
             .collect()
             .await;
 
-    // Phase 2: every unique URL once, however many queries returned it.
+    tracing::info!(
+        queries = queries.len(),
+        hits = searches.iter().flatten().map(Vec::len).sum::<usize>(),
+        failed = searches.iter().filter(|s| s.is_err()).count(),
+        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "web_search: searches done"
+    );
+    Searched {
+        queries,
+        searches,
+        dropped_queries,
+    }
+}
+
+/// Phase 2: fetch every unique result URL once, however many queries returned
+/// it, and fit each page to the threshold. This is the slow part: every page
+/// is a fetch, and a long one is a call to the compaction model.
+pub async fn fetch_phase<B: Backend>(
+    backend: &B,
+    settings: &RunSettings,
+    searched: Searched,
+) -> Report {
+    let Searched {
+        queries,
+        searches,
+        dropped_queries,
+    } = searched;
+    let started = std::time::Instant::now();
+
     let mut urls: Vec<String> = Vec::new();
     for hits in searches.iter().flatten() {
         for hit in hits {
@@ -150,14 +203,32 @@ pub async fn run<B: Backend>(
             }
         }
     }
+    tracing::info!(
+        pages = urls.len(),
+        concurrency = settings.page_concurrency,
+        "web_search: fetching pages"
+    );
     let pages: HashMap<String, Result<Page, String>> = stream::iter(urls)
         .map(|url| async move {
+            let page_started = std::time::Instant::now();
             let page = load_page(backend, &url, settings.threshold_chars).await;
+            tracing::debug!(
+                url = %url,
+                ok = page.is_ok(),
+                elapsed_ms = u64::try_from(page_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "web_search: page done"
+            );
             (url, page)
         })
         .buffered(settings.page_concurrency.max(1))
         .collect()
         .await;
+    tracing::info!(
+        pages = pages.len(),
+        failed = pages.values().filter(|p| p.is_err()).count(),
+        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "web_search: pages done"
+    );
 
     let queries = queries
         .into_iter()

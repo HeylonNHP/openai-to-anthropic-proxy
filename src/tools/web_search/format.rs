@@ -4,6 +4,7 @@
 //! well), one section per query, then a numbered SOURCES list so the model can
 //! cite real URLs instead of inventing them.
 
+use crate::tools::web_search::ddg::SearchHit;
 use crate::tools::web_search::run::{Entry, Report};
 
 /// Render a [`Report`] for the executor.
@@ -78,6 +79,18 @@ pub fn replay_text(entry: &Entry) -> String {
         }
         Ok(_) => out.push_str("text: (no extractable text)\n"),
         Err(reason) => out.push_str(&format!("text: (failed to fetch page: {reason})\n")),
+    }
+    out
+}
+
+/// What a later turn is shown for a result streamed before its page was
+/// fetched: the hit only (see
+/// [`crate::tools::web_search::protocol::search_result_from_hits`]).
+#[must_use]
+pub fn replay_text_for_hit(hit: &SearchHit) -> String {
+    let mut out = format!("title: {}\nurl: {}\n", hit.title, hit.url);
+    if !hit.snippet.is_empty() {
+        out.push_str(&format!("snippet: {}\n", hit.snippet));
     }
     out
 }

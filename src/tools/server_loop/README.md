@@ -156,6 +156,16 @@ last run done    ─▶ message_delta (the turn's usage), message_stop
   would be.
 * A buffered client (`stream: false`) is unchanged: every run is fetched whole,
   and a reply streamed anyway is collected first.
+* While a tool serves a call the loop also watches the client: blocks the tool
+  sends early go out at once, and a client that has gone away cancels the call
+  (a log line says so) instead of letting it run to the end for nobody.
+
+The loop logs each step at `info`: `→ executor run` / `← executor run`
+(per round), `→ serving server-tool call` / `← served server-tool call`
+(with elapsed time and sizes), the early send, and a client disconnect. The
+debug log also holds every SSE chunk sent to the client
+(`server-tool stream: sent to client`), cut at 4,000 bytes. A turn that stops
+between a tool finishing and the next `→ executor run` shows where.
 
 ## Failure handling
 
@@ -180,6 +190,7 @@ A tool is a struct implementing [`handler::ServerTool`](handler.rs):
 |---|---|
 | `executor_name` | the internal function name the model calls |
 | `serve` | serve one call: the client's blocks and the model's output text |
+| `serve_early` | *(optional)* serve a call for a streaming client, sending blocks that are final before the call is (`EarlyBlocks`); they must not be repeated in `Served::blocks`. Defaults to `serve` |
 | `on_executor_response` | *(optional)* see every executor response (the advisor's `iterations[]`) |
 | `exhausted` | *(optional)* it has refused a call: stop serving it, so a model that ignores the refusal cannot keep the turn alive |
 | `on_rerun_failure` | *(optional)* close any half-finished pair when a later run fails |

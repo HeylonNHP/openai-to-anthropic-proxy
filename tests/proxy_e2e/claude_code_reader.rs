@@ -265,3 +265,61 @@ async fn claude_code_still_sees_the_search_after_an_early_start() {
     assert_eq!(view.hits.len(), 2);
     assert!(text.contains("late answer"));
 }
+
+/// A client that leaves while the tool is still searching stops the search: the
+/// proxy does not keep querying the engine, and fetching pages, for nobody.
+#[tokio::test]
+async fn a_client_that_leaves_during_a_search_stops_the_search() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // A slow search engine that counts the searches it is asked for.
+    let asked: Arc<AtomicUsize> = Arc::default();
+    let counter = asked.clone();
+    let app = Router::new().route(
+        "/html/",
+        post(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", "text/html")
+                    .body(Body::from(FAKE_RESULTS_HTML))
+                    .unwrap()
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let engine = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let (upstream_addr, upstream) = start_fake_upstream().await;
+    script_search(
+        &upstream,
+        &["one", "two", "three"],
+        completed_response_with_id("r2", "never wanted"),
+    );
+    let proxy_addr = start_proxy(web_search_config(upstream_addr, engine)).await;
+
+    let mut res = post_messages(proxy_addr, web_search_request(true)).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    // The stream is open; the first search is under way.
+    let _ = res.chunk().await.unwrap();
+    while asked.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(res);
+
+    // Searches run one at a time, so a turn left running would ask for the
+    // other two as well.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "the search went on");
+    assert_eq!(
+        upstream.received_all.lock().await.len(),
+        1,
+        "no second executor run for a client that left"
+    );
+}

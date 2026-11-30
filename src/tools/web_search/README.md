@@ -104,6 +104,29 @@ own words.
 * A blob is only understood by this proxy: moving a conversation to the real
   Anthropic API loses the page content of earlier results.
 
+### Results reach a streaming client before the pages are fetched
+
+A call has two phases: the **searches** (a second or two each) and then the
+**pages**: every unique result URL is fetched, and a long page is summarised by
+the compaction model, which is a call through the shared upstream gate. With a
+busy upstream the second phase can take minutes, and the client has nothing to
+show for the search until it ends (Claude Code reports "Did no searches" if it
+gives up first).
+
+So a streaming client is sent the `server_tool_use` / `web_search_tool_result`
+pairs as soon as the searches are done (`ServerTool::serve_early`). The model
+still waits for the pages, and reads them as before.
+
+**Trade-off.** A streamed block cannot be changed, so these results carry only
+each hit's title, URL and snippet in `encrypted_content`
+(`protocol::search_result_from_hits`). The page text reaches the model of the
+turn that fetched it, but a *later* turn replays the snippet, not the page. A
+buffered client (`stream: false`) is unchanged: its blocks come with the call,
+page text included.
+
+Progress is in the log: `web_search: searches done`, `fetching pages`, each
+page and compaction call (debug, with elapsed time), and `pages done`.
+
 ### Compaction
 
 A page longer than `compaction_threshold_chars` is shortened:

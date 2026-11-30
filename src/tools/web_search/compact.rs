@@ -249,6 +249,26 @@ impl UpstreamCompactor {
 
 impl Compactor for UpstreamCompactor {
     async fn compact(&self, request: CompactRequest<'_>) -> Result<String, String> {
+        // Compaction shares the upstream gate with every model turn, so a
+        // busy upstream makes it wait: say how long each call took.
+        let started = std::time::Instant::now();
+        let chars = request.content.chars().count();
+        let pass = request.pass;
+        tracing::debug!(chars, pass, "web_search: compacting a page");
+        let result = self.compact_once(request).await;
+        tracing::debug!(
+            chars,
+            pass,
+            ok = result.is_ok(),
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "web_search: compaction call finished"
+        );
+        result
+    }
+}
+
+impl UpstreamCompactor {
+    async fn compact_once(&self, request: CompactRequest<'_>) -> Result<String, String> {
         let model = self.model.as_deref().ok_or_else(|| NO_MODEL.to_owned())?;
         let outbound = compaction_request(model, request);
         let timeout = COMPACTION_TIMEOUT.min(self.state.config.request_timeout);

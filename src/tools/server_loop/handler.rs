@@ -1,6 +1,7 @@
 //! The interface every proxy-served server tool implements.
 
 use futures_util::future::BoxFuture;
+use tokio::sync::mpsc::UnboundedSender;
 
 use crate::anthropic::{ResponseContentBlock, Usage};
 use crate::error::AppError;
@@ -33,6 +34,29 @@ pub(crate) struct Served {
     pub summary: CallSummary,
 }
 
+/// Where a tool puts blocks that are final before the call is: the loop sends
+/// them to a streaming client at once, instead of with the rest of the call's
+/// blocks. A tool that sends blocks here must leave them out of
+/// [`Served::blocks`].
+pub(crate) struct EarlyBlocks(UnboundedSender<Vec<ResponseContentBlock>>);
+
+impl EarlyBlocks {
+    pub(crate) const fn new(sender: UnboundedSender<Vec<ResponseContentBlock>>) -> Self {
+        Self(sender)
+    }
+
+    /// Hand `blocks` to the loop, to be sent now. Returns how many were taken
+    /// (none once the loop has stopped listening).
+    pub(crate) fn send(&self, blocks: Vec<ResponseContentBlock>) -> usize {
+        let count = blocks.len();
+        if self.0.send(blocks).is_ok() {
+            count
+        } else {
+            0
+        }
+    }
+}
+
 /// A server tool the proxy serves itself.
 ///
 /// A tool serves a call and says how it shows up in the final response; the
@@ -48,6 +72,18 @@ pub(crate) trait ServerTool: Send {
 
     /// Serve one call.
     fn serve<'a>(&'a mut self, attempt: &'a Attempt, call: &'a Call) -> BoxFuture<'a, Served>;
+
+    /// Serve one call for a streaming client, which can be sent blocks while
+    /// the call is still running. The default ignores that and serves the call
+    /// as [`serve`](Self::serve) does, sending everything at the end.
+    fn serve_early<'a>(
+        &'a mut self,
+        attempt: &'a Attempt,
+        call: &'a Call,
+        _early: &'a EarlyBlocks,
+    ) -> BoxFuture<'a, Served> {
+        self.serve(attempt, call)
+    }
 
     /// Called with EVERY buffered executor response, before its calls are
     /// routed. A tool that reports per-sampling numbers (the advisor's

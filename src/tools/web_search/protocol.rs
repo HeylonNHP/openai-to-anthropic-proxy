@@ -7,6 +7,7 @@
 
 use serde_json::{Value, json};
 
+use crate::tools::web_search::ddg::SearchHit;
 use crate::tools::web_search::run::Entry;
 use crate::tools::web_search::{format, history};
 
@@ -44,6 +45,37 @@ pub fn search_result<'a>(id: &str, entries: impl IntoIterator<Item = &'a Entry>)
                 "title": entry.hit.title,
                 "page_age": null,
                 "encrypted_content": history::encode(&format::replay_text(entry)),
+            })
+        })
+        .collect();
+    json!({
+        "type": "web_search_tool_result",
+        "tool_use_id": id,
+        "content": content,
+    })
+}
+
+/// A successful `web_search_tool_result` built from the hits alone, before any
+/// page is fetched, so a streaming client has its results as soon as the
+/// search is done.
+///
+/// A block cannot be changed once it is streamed, so what a LATER turn replays
+/// for these results is the title, URL and snippet of each hit; the page text
+/// reaches only the model of the turn that fetched it.
+#[must_use]
+pub fn search_result_from_hits<'a>(
+    id: &str,
+    hits: impl IntoIterator<Item = &'a SearchHit>,
+) -> Value {
+    let content: Vec<Value> = hits
+        .into_iter()
+        .map(|hit| {
+            json!({
+                "type": "web_search_result",
+                "url": hit.url,
+                "title": hit.title,
+                "page_age": null,
+                "encrypted_content": history::encode(&format::replay_text_for_hit(hit)),
             })
         })
         .collect();
