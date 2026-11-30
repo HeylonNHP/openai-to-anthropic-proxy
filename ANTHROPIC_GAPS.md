@@ -711,6 +711,173 @@ strong evidence, not proof.
 
 ---
 
+## I. Found by comparing the installed client with the proxy (2026-11-27)
+
+Source: three read-only passes over Claude Code 2.1.332 (its embedded JS, read
+statically) compared with the current proxy. The request-side pass also ran
+`claude.exe -p` against a throwaway local capture server, so entries marked
+*captured* were seen on the wire (headless `-p` mode only, stub server, no
+real upstream). Everything else is a static reading, strong evidence and not
+proof. Whether an upstream rejects a given shape was not tested.
+
+- [ ] **I1. Tool Search is on by default and the proxy empties its results**
+  - Client: with only `ANTHROPIC_BASE_URL` set, deferred-tool loading is on
+    (`ENABLE_TOOL_SEARCH` unset means "tst"). The ToolSearch tool answers with
+    `{"type":"tool_result","content":[{"type":"tool_reference","tool_name":"WebFetch"}]}`
+    (*captured*), and deferred tools carry `defer_loading: true`. Every request
+    also carries a placeholder tool, `DeferredToolPlaceholder`.
+  - Proxy: `src/translate.rs` (`tool_result_output`) drops any block without
+    `text`, so a reference-only result becomes an empty output. The word
+    `tool_reference` appears nowhere in `src/`. The placeholder tool is
+    forwarded upstream as a strict function tool.
+  - Impact: the model sees an empty result after "loading" a tool. The tool is
+    in `tools[]` on the next turn, so the loop mostly still works; the risks
+    are repeated ToolSearch calls and an upstream that rejects an empty
+    output (untested). Affects WebFetch, WebSearch and every MCP tool.
+  - Fix: render each reference as text ("Tool loaded: WebFetch"); drop the
+    placeholder tool. Users can set `ENABLE_TOOL_SEARCH=false` meanwhile.
+  - Severity: medium. Extends D4 and D5.
+
+- [ ] **I2. Upstream 401/403/404 pass through, and Claude Code retries a 401**
+  - Client: a 401 shows "Please run /login" and is retried; a 404 shows
+    "There's an issue with the selected model".
+  - Proxy: `into_response` keeps the upstream status as it is
+    (`src/error.rs`). The in-stream path deliberately avoids 401/400 for this
+    reason; the HTTP path does not.
+  - Impact: a bad upstream key reads as a login problem, and the operator
+    waits through up to ten retries on an error nobody can fix from there.
+  - Fix: map an upstream 401/403 to 502 `api_error` (as the failed-response
+    path already does), with a message naming the upstream.
+  - Severity: medium. Not covered by F2 (type mapping) or H6 (message text).
+
+- [ ] **I3. The proxy never sets `x-should-retry`**
+  - Client: 429 and every 5xx are retried (10 attempts, 32 s cap, so roughly
+    2.5 to 3 minutes) unless the response says `x-should-retry: false`.
+  - Proxy: no `x-should-retry` anywhere in `src/`. A passed-through
+    `insufficient_quota` 429 is retried like a transient one.
+  - Impact: a permanent failure (spent quota, bad key) is retried about ten
+    times before it is shown.
+  - Fix: send `x-should-retry: false` on errors the proxy knows are permanent.
+  - Severity: medium.
+
+- [ ] **I4. No ceiling on `max_tokens`**
+  - Client: asks for 32000 on an unrecognised model, 64000 on opus/sonnet-5
+    and 128000 for the WebFetch summariser (*captured*). Its recovery
+    matches only Anthropic's wording
+    (`max_tokens: N > M, which is the maximum allowed number of output tokens`).
+  - Proxy: `src/proxy.rs` only applies a floor. `src/context_overflow.rs`
+    deliberately skips "max_output_tokens" errors, so an upstream 400 reaches
+    the client as an opaque string.
+  - Impact: an upstream with a lower output cap may reject every turn.
+    Depends on the operator's `model_aliases`. Not tested against a live
+    upstream.
+  - Fix: a per-model output ceiling, or reword the error into Anthropic's form
+    so the client's own recovery lowers the value.
+  - Severity: medium.
+
+- [ ] **I5. `metadata.user_id` is JSON, and the 64-byte cut keeps the device id**
+  - Client: `{"device_id":"<64 hex>","account_uuid":"","session_id":"<uuid>"}`
+    (*captured*, about 150 characters). The session id also travels in
+    `X-Claude-Code-Session-Id`.
+  - Proxy: `src/translate.rs` truncates to 64 bytes on the assumption that the
+    leading part is the session id. In this format the first 64 bytes are
+    `{"device_id":"` plus 50 characters of the device id.
+  - Impact: every session on a machine sends the same `user` upstream, and a
+    stable device identifier goes to a third party. That matters under the
+    no-PII rule. Materially different from what G5 assumes.
+  - Fix: derive `user` from the session id (hashed), and read the session
+    header; never forward the device id.
+  - Severity: low-medium (privacy).
+
+- [ ] **I6. Structured outputs matter to internal helpers, not `--json-schema`** (refines D1)
+  - `--json-schema` does not use `output_config.format`: Claude Code adds an
+    ordinary `StructuredOutput` function tool (*captured*), which already
+    works through the proxy. D1's "high for `--json-schema`" was overstated.
+  - The real users are internal side queries that send a JSON schema: session
+    title, rename, hook prompts, memory recall, memory extraction, the task
+    ticker, the subagent classifier and the `/ship` PR text. The proxy drops
+    the schema, so a weaker upstream model may give null titles or failing
+    hooks. Static only.
+  - Severity: medium (was "low for the interactive CLI").
+
+- [ ] **I7. An error path closes a cut-off tool call as a complete block**
+  - The same flaw B2 fixed for `max_tokens`, on the error path. `emit_error`
+    and the `Failed`/`Error` arms call `finalize`, which closes the open tool
+    block with repaired arguments, then send `error`. On an in-stream
+    `api_error` after output, Claude Code keeps the partial response and
+    runs the closed tool calls.
+  - Impact: a call whose required parameters had all finished still runs;
+    otherwise it usually fails validation. Static for the client half.
+  - Severity: low-medium.
+
+- [ ] **I8. `message.model` echoes the upstream name, which makes thinking history "foreign"** (refines G3)
+  - Client: an assistant message whose `model` differs from the requested one
+    is treated as foreign, and signed thinking blocks are stripped from it
+    when the next request is built. The set of served models is in memory
+    only, so after `--resume` or a restart the first request drops them.
+  - Proxy: the streamed path echoes the upstream model; the early-start
+    placeholder echoes the requested one, so the value depends on whether the
+    upstream answered inside ten seconds.
+  - Impact: native reasoning replay is lost after a resume, plus a
+    prompt-cache miss. Only matters once C1 produces signed blocks.
+  - Fix: echo the model the client asked for.
+  - Severity: low-medium. Answers G3's "unverified" question.
+
+- [ ] **I9. A per-conversation billing header is forwarded as instructions**
+  - Client: `system[0]` is `x-anthropic-billing-header: cc_version=...; cc_entrypoint=...;`
+    (*captured*), with a suffix that differs between conversations.
+  - Proxy: nothing strips it, so the upstream reads a meaningless line and the
+    first line of `instructions` differs per conversation, which defeats
+    prefix-cache sharing between conversations.
+  - Fix: strip a leading system block that starts with `x-anthropic-billing-header:`.
+  - Severity: low.
+
+- [ ] **I10. The `server_tool_use` start-block input never reaches the client** (refines G2/G8)
+  - Claude Code discards a start block's `input` and rebuilds it from
+    `input_json_delta`. The proxy puts `{"query":"Web search"}` in the start
+    block and sends no delta, so the client stores `{}`. The result block is
+    also sent after the text, not straight after the use.
+  - Severity: low.
+
+- [ ] **I11. `message_delta` without a `stop_reason` is not tolerated** (refines H3)
+  - Claude Code reads `stop_reason` only when it is a string. A stream that
+    ends with none and no completed blocks triggers a non-streaming re-send.
+    The proxy produces this only on a stray `[DONE]`, which a Responses
+    upstream does not send, so it is rare.
+  - Severity: low.
+
+- [ ] **I12. Low-priority batch (docs and config)**
+  - `tool_addition` blocks inside `role: "system"` messages are dropped;
+    static only, not reproduced.
+  - `proxy_key` is accepted only as `X-Proxy-Key`, not as `Authorization` or
+    `x-api-key`. The documented route is `ANTHROPIC_CUSTOM_HEADERS`.
+  - WebFetch needs a hard-coded call to `api.anthropic.com` (domain check) and
+    fails on a locked-down network unless `skipWebFetchPreflight` is set.
+    Undocumented.
+  - On an unknown model id Claude Code omits `thinking` for helper calls and
+    may demote a forced `tool_choice` to auto. The working lever is
+    `CLAUDE_CODE_MODEL_CAPABILITIES`. Undocumented.
+  - The auto-mode classifier uses `stop_sequences` (relates to D6).
+  - The custom host name goes into the client's telemetry metadata; the docs
+    mention only the traffic switch, not `DISABLE_TELEMETRY`.
+
+### Corrections to earlier entries
+
+- **G4 (parallel blocks):** Claude Code keys blocks by index, so overlapping
+  open blocks are fine. The only cost is that stops are batched, so streaming
+  tool execution cannot start early.
+- **B6 (`message_stop` after `error`):** harmless to this client, because the
+  SDK throws on the `error` event first. Stays cosmetic.
+- **F1/F3 (request-id, rate-limit headers):** the client reads only
+  `anthropic-ratelimit-unified-*` (claude.ai subscribers). `request-id` is for
+  logs only. Neither is worth building for this client.
+- **D2:** `context_management` is always just `clear_thinking_20251015`.
+- **B2:** the design is safe for the CLI. The client's cut-off recovery code
+  needs an `error.details.error_code` the proxy cannot emit, but the generic
+  "resume directly" nudge runs before any tool does.
+- **Placeholder `message_start` (B8 fix):** usage merges correctly, since a
+  field from `message_delta` replaces a zero one.
+
 ## Not planned (inherent or out of scope)
 
 `top_k`, real thinking-budget enforcement, `code_execution`, `tool_search`,
