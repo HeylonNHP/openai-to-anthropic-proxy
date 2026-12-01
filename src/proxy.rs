@@ -7,6 +7,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,6 +22,7 @@ use bytes::Bytes;
 use eventsource_stream::{EventStream, Eventsource};
 use futures_util::{Stream, StreamExt};
 use std::time::Duration;
+use tracing::Instrument;
 
 use crate::anthropic::{
     AnthropicModelInfo, AnthropicModelsList, CreateMessageRequest, StreamEvent,
@@ -674,8 +676,44 @@ pub(crate) fn resolve_upstream_model(
     upstream_model
 }
 
+/// Process-wide request counter. Every line logged while a `/v1/messages`
+/// request is handled carries its number (the `req{id=N}` span), so one
+/// request can be followed through retries, fallbacks and tool rounds even
+/// when several run at once.
+static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// The `/v1/messages` handler: runs the request inside a `req{id=N}` span and
+/// logs one closing line with the outcome and the time taken.
+///
+/// For a streamed reply the line marks the point the response *starts*, not
+/// when the stream ends: a failure part-way through the stream is reported by
+/// the stream itself.
 async fn handle_messages(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let span = tracing::info_span!("req", id = REQUEST_SEQ.fetch_add(1, Ordering::Relaxed));
+    async move {
+        let start = Instant::now();
+        let result = handle_messages_inner(state, headers, body).await;
+        let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match &result {
+            Ok(response) => tracing::info!(
+                status = response.status().as_u16(),
+                elapsed_ms,
+                "← request finished"
+            ),
+            Err(err) => tracing::warn!(error = %err, elapsed_ms, "← request failed"),
+        }
+        result
+    }
+    .instrument(span)
+    .await
+}
+
+async fn handle_messages_inner(
+    state: AppState,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, AppError> {
@@ -743,6 +781,13 @@ async fn handle_messages(
             // silently become a no-op. This is the first attempt's count; a
             // `default_model` fallback re-translates into its own counter.
             replayed_chars = reasoning_replay.replayed_chars.get(),
+            // Size of what is being sent, so a failing request can be set
+            // beside one that worked without reading the full body.
+            body_bytes = serde_json::to_vec(&outbound).map_or(0, |b| b.len()),
+            input_items = match &outbound.input {
+                responses::Input::Items(items) => items.len(),
+                responses::Input::Text(_) => 1,
+            },
             "→ upstream"
         );
         (outbound, registry)
@@ -1047,6 +1092,34 @@ pub(crate) fn build_outbound(
     Ok((outbound, registry, reasoning_replay))
 }
 
+/// The response headers worth keeping in the log: the provider's request ids
+/// (what support asks for), the edge trace id, and `Retry-After`. A fixed list
+/// on purpose: never log headers wholesale, as some carry credentials.
+const UPSTREAM_TRACE_HEADERS: [&str; 5] = [
+    "x-request-id",
+    "openai-request-id",
+    "request-id",
+    "cf-ray",
+    "retry-after",
+];
+
+/// `name=value` pairs for [`UPSTREAM_TRACE_HEADERS`] present in `headers`,
+/// space-separated; `-` when none is. Values are cleaned by [`log_safe`].
+fn upstream_trace_headers(headers: &HeaderMap) -> String {
+    let pairs: Vec<String> = UPSTREAM_TRACE_HEADERS
+        .iter()
+        .filter_map(|name| {
+            let value = headers.get(*name)?.to_str().ok()?;
+            Some(format!("{name}={}", log_safe(value)))
+        })
+        .collect();
+    if pairs.is_empty() {
+        "-".to_owned()
+    } else {
+        pairs.join(" ")
+    }
+}
+
 /// The upstream Responses endpoint: the base URL plus `upstream_path`.
 pub(crate) fn upstream_url(config: &Config) -> String {
     format!(
@@ -1114,7 +1187,16 @@ impl Attempt {
         loop {
             let resp = self.send_once(url).await?;
             let status = resp.status();
+            let trace = upstream_trace_headers(resp.headers());
+            let elapsed_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
             if status.is_success() {
+                tracing::info!(
+                    %status,
+                    elapsed_ms,
+                    upstream_headers = %trace,
+                    model = %log_safe(&self.outbound.model),
+                    "← upstream ok"
+                );
                 break Ok(resp);
             }
             // Read before the body consumes the response.
@@ -1126,10 +1208,23 @@ impl Attempt {
             // store stripped. (The old code read a task-local captured before
             // the loop, which meant the log showed the pre-fallback body.)
             let sent = serde_json::to_string(&self.outbound).unwrap_or_default();
-            tracing::warn!(%status, body = %body, "← upstream error");
+            tracing::warn!(
+                %status,
+                body = %body,
+                elapsed_ms,
+                // Which try this is, so repeated failures are countable.
+                model_attempt = self.attempt,
+                param_retries = self.param_retries,
+                fallback_used = self.fallback_used,
+                // The provider's own request id (and similar): what to quote
+                // when asking them why a call failed.
+                upstream_headers = %trace,
+                "← upstream error"
+            );
             tracing::warn!(
                 target: "upstream_payload",
                 %status,
+                sent_bytes = sent.len(),
                 sent_body = %sent,
                 "← upstream error (full payload)"
             );
@@ -1453,15 +1548,19 @@ impl Attempt {
         // The guard cancels the upstream call if the client goes away while
         // it is in flight: before the deadline this future is dropped (and
         // the guard with it); after it, `splice_source` holds the guard.
-        let guard = crate::early_start::AbortOnDrop::spawn(async move {
-            let result = match self.execute(&url).await {
-                Ok(outcome) => Ok((self, outcome)),
-                Err(err) => Err(err),
-            };
-            // The receiver is gone when the client disconnected: nothing
-            // to tell.
-            let _ = tx.send(result);
-        });
+        let guard = crate::early_start::AbortOnDrop::spawn(
+            async move {
+                let result = match self.execute(&url).await {
+                    Ok(outcome) => Ok((self, outcome)),
+                    Err(err) => Err(err),
+                };
+                // The receiver is gone when the client disconnected: nothing
+                // to tell.
+                let _ = tx.send(result);
+            }
+            // A spawned task does not inherit the span: keep the request id.
+            .instrument(tracing::Span::current()),
+        );
 
         match tokio::time::timeout(crate::early_start::START_AFTER, rx.recv()).await {
             // The upstream answered inside the deadline: the ordinary

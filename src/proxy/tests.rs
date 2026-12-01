@@ -692,3 +692,20 @@ async fn dropping_the_spliced_stream_cancels_the_upstream_task() {
         "the task was aborted, not completed"
     );
 }
+
+#[test]
+fn upstream_trace_headers_keeps_only_the_listed_ones() {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-request-id", "req_abc123".parse().unwrap());
+    headers.insert("cf-ray", "8f1-SYD".parse().unwrap());
+    headers.insert("set-cookie", "session=secret".parse().unwrap());
+    headers.insert("authorization", "Bearer secret".parse().unwrap());
+    let line = upstream_trace_headers(&headers);
+    assert_eq!(line, "x-request-id=req_abc123 cf-ray=8f1-SYD");
+    assert!(!line.contains("secret"));
+}
+
+#[test]
+fn upstream_trace_headers_is_a_dash_when_none_present() {
+    assert_eq!(upstream_trace_headers(&HeaderMap::new()), "-");
+}
