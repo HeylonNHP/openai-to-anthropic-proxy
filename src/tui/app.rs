@@ -19,6 +19,9 @@ use ratatui::widgets::{
 };
 use unicode_width::UnicodeWidthStr;
 
+use super::colors::{
+    TOOL_DIM_COLOR, TOOL_ERROR_COLOR, TOOL_OK_COLOR, TOOL_WARN_COLOR, TokenQuantity,
+};
 use super::format::{
     DASH, OUTCOME_ERROR, OUTCOME_OK, OUTCOME_PARTIAL, OUTCOME_REFUSED, format_token_count,
 };
@@ -35,20 +38,6 @@ use crate::config::JsonConfig;
 /// the scrollable `List` widget the entire buffer is reachable via
 /// `PageUp`/`PageDown`/`Home`/`End`.
 const LOG_TAIL: usize = 1000;
-
-// Keep token colours in one place so SESSION TOKENS and RECENT REQUESTS
-// cannot drift apart as either display is changed.
-const TOKEN_INPUT_COLOR: Color = Color::Green;
-const TOKEN_OUTPUT_COLOR: Color = Color::Red;
-const TOKEN_CACHE_COLOR: Color = Color::Cyan;
-const TOKEN_REASONING_COLOR: Color = Color::Yellow;
-
-// A tool row's outcome is the only part that changes meaning from row to
-// row, so it carries the colour; the rest of the row is structure.
-const TOOL_OK_COLOR: Color = Color::Green;
-const TOOL_ERROR_COLOR: Color = Color::Red;
-const TOOL_WARN_COLOR: Color = Color::Yellow;
-const TOOL_DIM_COLOR: Color = Color::DarkGray;
 
 /// Stable, ordered list of inbound models for display. We sort the live
 /// map's keys for stability; the `default_model` is rendered as its
@@ -710,13 +699,10 @@ impl TuiApp {
         dash.row(
             "MODEL MAPPINGS + SESSION TOKENS   j/k select \u{00b7} Enter edit \u{00b7} a/d add/remove",
         );
-        dash.row(&format!(
-            "  {:<5}{:<26} {:<20} {:<12} {:>5} {:>7} {:>7} {:>7} {:>12}",
-            "#", "INBOUND MODEL", "UPSTREAM MODEL", "LEARNED", "REQ", "IN", "OUT", "THINK", "CACHE"
-        ));
+        dash.row_spans(format_table_header());
         for (i, row) in rows.iter().enumerate() {
             let learned = format_learned_params(registry.unsupported_for(&row.outbound));
-            dash.row(&format_table_row(
+            dash.row_spans(format_table_row(
                 i == self.selected,
                 row.dirty,
                 i + 1,
@@ -733,7 +719,7 @@ impl TuiApp {
         // crowd the request log out of the frame.
         const GROUP_CAP: usize = 6;
         dash.row(&labelled_rule("ALL COMBINED", inner));
-        dash.row(&format_summary_row("ALL MODELS", &combined_totals(&totals)));
+        dash.row_spans(format_summary_row("ALL MODELS", &combined_totals(&totals)));
 
         let mut unmapped: Vec<(String, TokenTotals)> = totals
             .inbound
@@ -746,7 +732,7 @@ impl TuiApp {
             let count = unmapped.len();
             dash.row(&labelled_rule("unmapped inbound", inner));
             for (model, totals) in unmapped.into_iter().take(GROUP_CAP) {
-                dash.row(&format_summary_row(&model, &totals));
+                dash.row_spans(format_summary_row(&model, &totals));
             }
             if count > GROUP_CAP {
                 dash.row(&format!(
@@ -766,7 +752,7 @@ impl TuiApp {
             let count = actual.len();
             dash.row(&labelled_rule("actual fallback models", inner));
             for (model, totals) in actual.into_iter().take(GROUP_CAP) {
-                dash.row(&format_summary_row(&model, &totals));
+                dash.row_spans(format_summary_row(&model, &totals));
             }
             if count > GROUP_CAP {
                 dash.row(&format!(
@@ -830,13 +816,12 @@ impl TuiApp {
         // 30-row terminal the dashboard was given a 120-row-tall
         // area, which caused the log to overflow the buffer. Use a
         // free function (see below) that always uses `parent.height`.
-        let dash_lines = dash
-            .lines
-            .iter()
-            .map(|line| style_token_usage_line(line))
-            .collect::<Vec<_>>();
+        //
+        // The rows carry their own colours: the table's token columns
+        // are painted per column, so a figure means the same thing
+        // here as it does in the request log.
         frame.render_widget(
-            Paragraph::new(dash_lines).style(Style::default().fg(Color::White)),
+            Paragraph::new(dash.lines).style(Style::default().fg(Color::White)),
             centered(dash.width, dash_area),
         );
 
@@ -1262,6 +1247,11 @@ fn tool_outcome_style(outcome: &str) -> Style {
     }
 }
 
+/// Style a log line's token figures: each number takes the colour of
+/// the quantity the words around it name.
+///
+/// The palette is shared with the dashboard's token table, so a green
+/// figure means the same thing in both places.
 fn style_token_usage_line(text: &str) -> Line<'static> {
     let bytes = text.as_bytes();
     let mut ranges = Vec::new();
@@ -1281,35 +1271,32 @@ fn style_token_usage_line(text: &str) -> Line<'static> {
         let end = index;
         let before = text[..start].trim_end();
         let after = &text[end..];
-        let color =
+        let quantity =
             if before.ends_with("cache") || before.contains("cache:") || before.ends_with('/') {
-                Some(TOKEN_CACHE_COLOR)
+                Some(TokenQuantity::Cache)
             } else if before.ends_with("in") || after.starts_with(" in") {
-                Some(TOKEN_INPUT_COLOR)
+                Some(TokenQuantity::Input)
             } else if before.ends_with("out") || after.starts_with(" out") {
-                Some(TOKEN_OUTPUT_COLOR)
+                Some(TokenQuantity::Output)
             } else if before.ends_with("reason")
                 || before.ends_with("thinking")
                 || after.starts_with(" thinking")
             {
-                Some(TOKEN_REASONING_COLOR)
+                Some(TokenQuantity::Reasoning)
             } else {
                 None
             };
 
-        if let Some(color) = color {
-            ranges.push((start, end, color));
+        if let Some(quantity) = quantity {
+            ranges.push((start, end, quantity));
         }
     }
 
     let mut spans = Vec::with_capacity(ranges.len() * 2 + 1);
     let mut cursor = 0;
-    for (start, end, color) in ranges {
+    for (start, end, quantity) in ranges {
         spans.push(Span::raw(text[cursor..start].to_owned()));
-        spans.push(Span::styled(
-            text[start..end].to_owned(),
-            Style::default().fg(color),
-        ));
+        spans.push(Span::styled(text[start..end].to_owned(), quantity.style()));
         cursor = end;
     }
     spans.push(Span::raw(text[cursor..].to_owned()));
@@ -1321,6 +1308,9 @@ fn style_token_usage_line(text: &str) -> Line<'static> {
 /// Columns are fixed-width so the per-model rows, the header and the
 /// trailing summary rows all line up; `Panel::row` truncates the whole
 /// line if the terminal is narrower than the table.
+///
+/// The four token columns carry the colour of the quantity they count,
+/// so a figure means the same thing here as it does in the request log.
 fn format_table_row(
     selected: bool,
     dirty: bool,
@@ -1329,7 +1319,7 @@ fn format_table_row(
     upstream: &str,
     learned: &str,
     total: Option<&TokenTotals>,
-) -> String {
+) -> Vec<Span<'static>> {
     let cursor = if selected { '>' } else { ' ' };
     let dirty = if dirty { '*' } else { ' ' };
     let (req, input, output, thinking, cache) = total.map_or_else(
@@ -1352,27 +1342,89 @@ fn format_table_row(
             )
         },
     );
-    format!(
-        "  {cursor}{index:<2}{dirty} {inbound:<26} {upstream:<20} {learned:<12} {req:>5} {input:>7} {output:>7} {thinking:>7} {cache:>12}",
+    let mut spans = vec![Span::raw(format!(
+        "  {cursor}{index:<2}{dirty} {inbound:<26} {upstream:<20} {learned:<12} ",
         inbound = truncate(inbound, 26),
         upstream = truncate(upstream, 20),
         learned = truncate(learned, 12),
-    )
+    ))];
+    spans.extend(token_cells(&req, &input, &output, &thinking, &cache));
+    spans
+}
+
+/// Render the header row of the merged routing + token table.
+///
+/// The token column headings wear the colour of the quantity they
+/// head, so the mapping from colour to figure is visible without
+/// reading the numbers.
+fn format_table_header() -> Vec<Span<'static>> {
+    vec![
+        Span::raw(format!(
+            "  {:<5}{:<26} {:<20} {:<12} {:>5} ",
+            "#", "INBOUND MODEL", "UPSTREAM MODEL", "LEARNED", "REQ"
+        )),
+        Span::styled(format!("{:>7}", "IN"), TokenQuantity::Input.style()),
+        Span::raw(" "),
+        Span::styled(format!("{:>7}", "OUT"), TokenQuantity::Output.style()),
+        Span::raw(" "),
+        Span::styled(format!("{:>7}", "THINK"), TokenQuantity::Reasoning.style()),
+        Span::raw(" "),
+        Span::styled(format!("{:>12}", "CACHE"), TokenQuantity::Cache.style()),
+    ]
 }
 
 /// Render a trailing summary row. The label is padded into the space the
 /// mapping columns occupy so the numbers land under the table's numeric
 /// columns instead of drifting left.
-fn format_summary_row(label: &str, total: &TokenTotals) -> String {
-    format!(
-        "  {:<66}{:>5} {:>7} {:>7} {:>7} {:>12}",
-        truncate(label, 66),
-        total.requests,
-        format_token_count(total.input_tokens),
-        format_token_count(total.output_tokens),
-        format_token_count(total.reasoning_tokens),
-        format_cache_counts(total),
-    )
+fn format_summary_row(label: &str, total: &TokenTotals) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::raw(format!("  {:<66}", truncate(label, 66)))];
+    spans.extend(token_cells(
+        &total.requests.to_string(),
+        &format_token_count(total.input_tokens),
+        &format_token_count(total.output_tokens),
+        &format_token_count(total.reasoning_tokens),
+        &format_cache_counts(total),
+    ));
+    spans
+}
+
+/// The numeric columns every row of the table ends with: the request
+/// count, then the four token quantities.
+///
+/// The request count is not a token quantity, so it stays uncoloured.
+/// The token figures take the colour of the quantity they count, which
+/// is the same colour the request log gives them.
+fn token_cells(
+    req: &str,
+    input: &str,
+    output: &str,
+    thinking: &str,
+    cache: &str,
+) -> Vec<Span<'static>> {
+    vec![
+        Span::raw(format!("{req:>5} ")),
+        quantity_span(input, 7, TokenQuantity::Input),
+        Span::raw(" "),
+        quantity_span(output, 7, TokenQuantity::Output),
+        Span::raw(" "),
+        quantity_span(thinking, 7, TokenQuantity::Reasoning),
+        Span::raw(" "),
+        quantity_span(cache, 12, TokenQuantity::Cache),
+    ]
+}
+
+/// One token figure, right-aligned in `width` cells and drawn in the
+/// colour of the quantity it counts.
+///
+/// A placeholder dash is not a figure — there is no measurement there —
+/// so it keeps the default colour.
+fn quantity_span(text: &str, width: usize, quantity: TokenQuantity) -> Span<'static> {
+    let padded = format!("{text:>width$}");
+    if text == DASH {
+        Span::raw(padded)
+    } else {
+        Span::styled(padded, quantity.style())
+    }
 }
 
 /// Prompt-cache traffic, compacted for the CACHE column as `{read}r/{write}w`.

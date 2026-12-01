@@ -2,6 +2,11 @@ use super::*;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
+/// The plain text of a styled row, for width and content assertions.
+fn row_text(spans: &[Span<'static>]) -> String {
+    spans.iter().map(|s| s.content.to_string()).collect()
+}
+
 fn make_store() -> std::sync::Arc<MappingsStore> {
     std::sync::Arc::new(MappingsStore::from_parts(
         super::super::runtime::RuntimeMappings {
@@ -37,15 +42,15 @@ fn token_usage_values_are_color_coded() {
 
     assert_eq!(styled.len(), 5);
     assert_eq!(styled[0].content, "1.00k");
-    assert_eq!(styled[0].style.fg, Some(TOKEN_INPUT_COLOR));
+    assert_eq!(styled[0].style.fg, Some(TokenQuantity::Input.color()));
     assert_eq!(styled[1].content, "1.00m");
-    assert_eq!(styled[1].style.fg, Some(TOKEN_OUTPUT_COLOR));
+    assert_eq!(styled[1].style.fg, Some(TokenQuantity::Output.color()));
     assert_eq!(styled[2].content, "1.23k");
-    assert_eq!(styled[2].style.fg, Some(TOKEN_CACHE_COLOR));
+    assert_eq!(styled[2].style.fg, Some(TokenQuantity::Cache.color()));
     assert_eq!(styled[3].content, "999");
-    assert_eq!(styled[3].style.fg, Some(TOKEN_CACHE_COLOR));
+    assert_eq!(styled[3].style.fg, Some(TokenQuantity::Cache.color()));
     assert_eq!(styled[4].content, "1.00b");
-    assert_eq!(styled[4].style.fg, Some(TOKEN_REASONING_COLOR));
+    assert_eq!(styled[4].style.fg, Some(TokenQuantity::Reasoning.color()));
 }
 
 #[test]
@@ -62,15 +67,15 @@ fn recent_request_token_values_are_color_coded() {
 
     assert_eq!(styled.len(), 5);
     assert_eq!(styled[0].content, "1.23k");
-    assert_eq!(styled[0].style.fg, Some(TOKEN_INPUT_COLOR));
+    assert_eq!(styled[0].style.fg, Some(TokenQuantity::Input.color()));
     assert_eq!(styled[1].content, "1.00m");
-    assert_eq!(styled[1].style.fg, Some(TOKEN_OUTPUT_COLOR));
+    assert_eq!(styled[1].style.fg, Some(TokenQuantity::Output.color()));
     assert_eq!(styled[2].content, "2.00m");
-    assert_eq!(styled[2].style.fg, Some(TOKEN_REASONING_COLOR));
+    assert_eq!(styled[2].style.fg, Some(TokenQuantity::Reasoning.color()));
     assert_eq!(styled[3].content, "1.00mr");
-    assert_eq!(styled[3].style.fg, Some(TOKEN_CACHE_COLOR));
+    assert_eq!(styled[3].style.fg, Some(TokenQuantity::Cache.color()));
     assert_eq!(styled[4].content, "999w");
-    assert_eq!(styled[4].style.fg, Some(TOKEN_CACHE_COLOR));
+    assert_eq!(styled[4].style.fg, Some(TokenQuantity::Cache.color()));
 }
 
 /// A tool row carries URLs, queries and error codes. A number in one of
@@ -162,7 +167,7 @@ fn summary_row_formats_every_token_field() {
         reasoning_tokens: 1_000_000_000,
     };
 
-    let row = format_summary_row("model", &total);
+    let row = row_text(&format_summary_row("model", &total));
     assert!(row.contains("1.00k"), "input: {row}");
     assert!(row.contains("1.00m"), "output: {row}");
     assert!(row.contains("1.23kr/999w"), "cache: {row}");
@@ -170,7 +175,7 @@ fn summary_row_formats_every_token_field() {
     // The label must not change the row width, or columns drift.
     assert_eq!(
         row.len(),
-        format_summary_row("a much longer label here", &total).len()
+        row_text(&format_summary_row("a much longer label here", &total)).len()
     );
 }
 
@@ -178,10 +183,6 @@ fn summary_row_formats_every_token_field() {
 /// same width, or the columns visibly drift apart.
 #[test]
 fn merged_table_rows_are_all_the_same_width() {
-    let header = format!(
-        "  {:<5}{:<26} {:<20} {:<12} {:>5} {:>7} {:>7} {:>7} {:>12}",
-        "#", "INBOUND MODEL", "UPSTREAM MODEL", "LEARNED", "REQ", "IN", "OUT", "THINK", "CACHE"
-    );
     let total = TokenTotals {
         requests: 42,
         input_tokens: 1_200_000,
@@ -190,7 +191,8 @@ fn merged_table_rows_are_all_the_same_width() {
         cache_creation_input_tokens: 0,
         reasoning_tokens: 900_000,
     };
-    let populated = format_table_row(
+    let header = row_text(&format_table_header());
+    let populated = row_text(&format_table_row(
         true,
         true,
         7,
@@ -198,9 +200,17 @@ fn merged_table_rows_are_all_the_same_width() {
         "gpt-5.6-terra",
         "temp+top_p",
         Some(&total),
-    );
-    let empty = format_table_row(false, false, 8, "haiku", "gpt-5.6-luna", DASH, None);
-    let summary = format_summary_row("all models", &total);
+    ));
+    let empty = row_text(&format_table_row(
+        false,
+        false,
+        8,
+        "haiku",
+        "gpt-5.6-luna",
+        DASH,
+        None,
+    ));
+    let summary = row_text(&format_summary_row("all models", &total));
 
     for (name, line) in [
         ("header", header),
@@ -222,13 +232,188 @@ fn merged_table_rows_are_all_the_same_width() {
 /// "not used" is never mistaken for "used zero tokens".
 #[test]
 fn unused_model_row_shows_dashes_not_zeros() {
-    let row = format_table_row(false, false, 1, "haiku", "gpt-5.6-luna", DASH, None);
+    let row = row_text(&format_table_row(
+        false,
+        false,
+        1,
+        "haiku",
+        "gpt-5.6-luna",
+        DASH,
+        None,
+    ));
     assert!(
         !row.contains('0'),
         "no zero counts for an unused model: {row}"
     );
     // One for LEARNED plus one per token column.
     assert_eq!(row.matches(DASH).count(), 6, "one dash per empty cell");
+}
+
+/// The mapping table's token figures wear the same colours as the
+/// request log's, so one palette means one thing wherever it appears.
+#[test]
+fn mapping_table_figures_use_the_request_logs_colours() {
+    let total = TokenTotals {
+        requests: 42,
+        input_tokens: 1_200_000,
+        output_tokens: 340_000,
+        cache_read_input_tokens: 1_000_000,
+        cache_creation_input_tokens: 0,
+        reasoning_tokens: 900_000,
+    };
+    let row = format_table_row(
+        false,
+        false,
+        1,
+        "claude-opus-4-8",
+        "gpt-5.6-terra",
+        DASH,
+        Some(&total),
+    );
+    let coloured: Vec<_> = row.iter().filter(|span| span.style.fg.is_some()).collect();
+
+    // IN, OUT, THINK, CACHE — the request count is not a token
+    // quantity, so it stays uncoloured.
+    assert_eq!(coloured.len(), 4, "one colour per token column");
+    assert_eq!(coloured[0].style.fg, Some(TokenQuantity::Input.color()));
+    assert_eq!(coloured[1].style.fg, Some(TokenQuantity::Output.color()));
+    assert_eq!(coloured[2].style.fg, Some(TokenQuantity::Reasoning.color()));
+    assert_eq!(coloured[3].style.fg, Some(TokenQuantity::Cache.color()));
+}
+
+/// The column headings wear the colour of the quantity they head, so
+/// the reader can tell which column is which without reading the
+/// figures. Each heading must sit over its own column.
+#[test]
+fn the_column_headings_wear_their_columns_colour() {
+    let header = format_table_header();
+    let coloured: Vec<_> = header
+        .iter()
+        .filter(|span| span.style.fg.is_some())
+        .collect();
+
+    assert_eq!(coloured.len(), 4, "one heading per token column");
+    assert_eq!(coloured[0].content, "     IN");
+    assert_eq!(coloured[0].style.fg, Some(TokenQuantity::Input.color()));
+    assert_eq!(coloured[1].content, "    OUT");
+    assert_eq!(coloured[1].style.fg, Some(TokenQuantity::Output.color()));
+    assert_eq!(coloured[2].content, "  THINK");
+    assert_eq!(coloured[2].style.fg, Some(TokenQuantity::Reasoning.color()));
+    assert_eq!(coloured[3].content, "       CACHE");
+    assert_eq!(coloured[3].style.fg, Some(TokenQuantity::Cache.color()));
+
+    // A heading and its figures must sit in the same column, or the
+    // heading names the wrong column.
+    let total = TokenTotals {
+        requests: 42,
+        input_tokens: 1_200_000,
+        output_tokens: 340_000,
+        cache_read_input_tokens: 1_000_000,
+        cache_creation_input_tokens: 0,
+        reasoning_tokens: 900_000,
+    };
+    let row = format_table_row(
+        false,
+        false,
+        1,
+        "claude-opus-4-8",
+        "gpt-5.6-terra",
+        DASH,
+        Some(&total),
+    );
+    // The column each coloured span ends in, in order.
+    let ends = |spans: &[Span<'static>]| -> Vec<usize> {
+        let mut seen = 0usize;
+        let mut ends = Vec::new();
+        for span in spans {
+            seen += span.content.chars().count();
+            if span.style.fg.is_some() {
+                ends.push(seen);
+            }
+        }
+        ends
+    };
+    assert_eq!(
+        ends(&header),
+        ends(&row),
+        "heading and figure columns differ"
+    );
+}
+
+/// The colours have to survive the trip to the screen: the dashboard
+/// renders the table's cells with their own colours, and the request
+/// log colours the same quantities the same way.
+#[test]
+fn the_rendered_table_and_the_rendered_log_agree_on_colour() {
+    let mut app = make_app_with_capabilities(std::sync::Arc::new(
+        crate::capabilities::CapabilityStore::new(),
+    ));
+    app.stats.record(
+        "claude-opus-4-8",
+        super::super::stats::TokenUsage {
+            input_tokens: 1_200,
+            output_tokens: 340,
+            cache_read_input_tokens: 1_000,
+            cache_creation_input_tokens: 0,
+            reasoning_tokens: 900,
+        },
+    );
+    app.push_log(LogLine {
+        text: "  200  |  1.25s  |  1200 in  |  340 out  |  900 thinking  |  cache: 1000r 0w".into(),
+        kind: LogKind::Response,
+    });
+
+    let backend = TestBackend::new(140, 40);
+    let mut terminal = Terminal::new(backend).expect("terminal");
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            app.render(frame, area);
+        })
+        .expect("draw failed");
+    let buffer = terminal.backend().buffer().clone();
+
+    // The colour of a figure, found by its text in the row that
+    // carries it.
+    let colour_in = |row_marker: &str, needle: &str| {
+        let row_text = |row: u16| -> String {
+            (0..buffer.area.width)
+                .map(|col| buffer[(col, row)].symbol())
+                .collect()
+        };
+        let row = (0..buffer.area.height)
+            .find(|row| row_text(*row).contains(row_marker))
+            .expect("row is on screen");
+        let text = row_text(row);
+        let offset = text.find(needle).expect("figure is on screen");
+        // The offset is a byte index; the buffer is indexed by column.
+        let col = text[..offset].chars().count() as u16;
+        buffer[(col, row)].fg
+    };
+
+    // The mapping table's own figures.
+    assert_eq!(
+        colour_in("claude-opus-4-8", "1.20k"),
+        TokenQuantity::Input.color()
+    );
+    assert_eq!(
+        colour_in("claude-opus-4-8", "340"),
+        TokenQuantity::Output.color()
+    );
+    assert_eq!(
+        colour_in("claude-opus-4-8", "900"),
+        TokenQuantity::Reasoning.color()
+    );
+    assert_eq!(
+        colour_in("claude-opus-4-8", "1.00kr"),
+        TokenQuantity::Cache.color()
+    );
+
+    // The request log's figures, from the same palette.
+    assert_eq!(colour_in("1.25s", "1.20k"), TokenQuantity::Input.color());
+    assert_eq!(colour_in("1.25s", "340"), TokenQuantity::Output.color());
+    assert_eq!(colour_in("1.25s", "900"), TokenQuantity::Reasoning.color());
+    assert_eq!(colour_in("1.25s", "1.00kr"), TokenQuantity::Cache.color());
 }
 
 #[test]

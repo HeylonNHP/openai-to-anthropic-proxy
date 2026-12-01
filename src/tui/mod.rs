@@ -18,6 +18,7 @@ pub mod runner;
 pub mod runtime;
 pub mod stats;
 
+pub(crate) mod colors;
 pub(crate) mod format;
 
 pub use output::{LogKind, LogLine, OutputSink};

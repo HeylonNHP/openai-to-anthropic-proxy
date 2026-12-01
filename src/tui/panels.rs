@@ -5,6 +5,7 @@
 //! measurements use `unicode-width` so wide CJK characters in
 //! status messages don't break the border alignment.
 
+use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
 /// Rounded-panel corner / side glyphs (single-line).
@@ -24,7 +25,7 @@ pub struct Panel {
     /// Total width in terminal cells (including the two border cells).
     pub width: u16,
     /// Rendered lines, each exactly `width` cells.
-    pub lines: Vec<String>,
+    pub lines: Vec<Line<'static>>,
 }
 
 impl Panel {
@@ -75,7 +76,7 @@ impl Panel {
         bot.push_str(BR);
         debug_assert_eq!(bot.width(), total, "bottom border width mismatch");
 
-        let lines = vec![top, bot];
+        let lines = vec![Line::from(top), Line::from(bot)];
         Self {
             width: total as u16,
             lines,
@@ -90,25 +91,36 @@ impl Panel {
         for _ in 0..inner {
             dashes.push_str(H);
         }
-        self.lines.push(format!("{ML}{dashes}{MR}"));
+        self.lines.push(Line::from(format!("{ML}{dashes}{MR}")));
     }
 
     /// Append a content row. The text is truncated to the inner width
     /// and right-padded with spaces so the right border stays aligned
     /// regardless of the text's measured width.
     pub fn row(&mut self, text: &str) {
+        self.row_spans(vec![Span::raw(text.to_owned())]);
+    }
+
+    /// Append a content row whose parts carry their own colours.
+    ///
+    /// The row is trimmed to the inner width exactly as a plain row
+    /// is, so a coloured row and a plain row reach the same right
+    /// border.
+    pub fn row_spans(&mut self, spans: Vec<Span<'static>>) {
         let inner = self.width as usize - 2;
-        let truncated = truncate_to_width(text, inner);
-        let pad = inner.saturating_sub(truncated.width());
-        let mut s = String::with_capacity(self.width as usize);
-        s.push_str(V);
-        s.push_str(&truncated);
-        for _ in 0..pad {
-            s.push(' ');
-        }
-        s.push_str(V);
-        debug_assert_eq!(s.width(), self.width as usize, "row width mismatch");
-        self.lines.push(s);
+        let (spans, used) = truncate_spans(spans, inner);
+        let pad = inner.saturating_sub(used);
+        let mut row = Vec::with_capacity(spans.len() + 2);
+        row.push(Span::raw(V.to_owned()));
+        row.extend(spans);
+        row.push(Span::raw(format!("{}{}", " ".repeat(pad), V)));
+        let line = Line::from(row);
+        debug_assert_eq!(
+            line.width(),
+            self.width as usize,
+            "row width mismatch: {line:?}"
+        );
+        self.lines.push(line);
     }
 
     /// Number of rendered lines.
@@ -120,6 +132,32 @@ impl Panel {
     pub fn is_empty(&self) -> bool {
         self.lines.len() <= 2
     }
+}
+
+/// Trim a styled row to `max_width` display cells, keeping the colour
+/// of whatever fits.
+///
+/// Returns the spans that fit and the width they use.
+fn truncate_spans(spans: Vec<Span<'static>>, max_width: usize) -> (Vec<Span<'static>>, usize) {
+    let mut kept = Vec::with_capacity(spans.len());
+    let mut used = 0usize;
+    for span in spans {
+        let width = span.content.width();
+        if used + width <= max_width {
+            used += width;
+            kept.push(span);
+            continue;
+        }
+        // This span straddles the limit: cut it, and drop the rest.
+        let room = max_width - used;
+        if room > 0 {
+            let cut = truncate_to_width(&span.content, room);
+            used += cut.width();
+            kept.push(Span::styled(cut, span.style));
+        }
+        break;
+    }
+    (kept, used)
 }
 
 /// Truncate `s` so its measured width does not exceed `max_width`.
