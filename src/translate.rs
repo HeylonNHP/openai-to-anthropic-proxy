@@ -677,7 +677,11 @@ fn enforce_strict_property_budget(tools: &mut [ToolDefinition], budget: usize) {
 ///     `(?<=`, `(?<!`) gives `regex lookaround is not supported`, and a
 ///     Unicode property escape (`\p{...}`, `\P{...}`) gives
 ///     `'<pattern>' is not a 'regex'` (live: Claude Code's `ArtifactData`
-///     declares its path patterns with negative lookahead).
+///     declares its path patterns with negative lookahead). A third class
+///     does not fail validation, it crashes the upstream: a `\0` null
+///     escape (`^[^\0]*$`, as Claude Code's `Artifact` tool declares on
+///     `file_paths`) answers every request that carries the tool with a
+///     `500 server_error`, where `\x00` is accepted (live, 2026-12-01).
 ///     Backreferences, possessive quantifiers and atomic groups ARE
 ///     accepted, so this is a targeted predicate rather than a
 ///     `regex::Regex::new` compile test: the Rust engine also rejects
@@ -1121,7 +1125,8 @@ fn reconcile_strict_inner(v: &mut Value, force_object: bool, original: Option<&V
                 tracing::warn!(
                     pattern = %pattern,
                     "dropping an unsupported `pattern` from a tool schema; the Responses strict \
-                     validator rejects regex lookaround and Unicode property escapes. See \
+                     validator rejects regex lookaround and Unicode property escapes, and \
+                     fails with a 500 on a `\\0` null escape. See \
                      sanitize_tool_schema doc comment in src/translate.rs."
                 );
             }
@@ -1372,7 +1377,9 @@ const ANNOTATION_ONLY_UNSUPPORTED_KEYWORDS: &[&str] = &["examples"];
 /// Two classes are confirmed against the live upstream: lookaround
 /// groups (`(?=`, `(?!`, `(?<=`, `(?<!`) are rejected with `regex
 /// lookaround is not supported`, and Unicode property escapes
-/// (`\p{...}`, `\P{...}`) with `'<pattern>' is not a 'regex'`.
+/// (`\p{...}`, `\P{...}`) with `'<pattern>' is not a 'regex'`. A third,
+/// the `\0` null escape, is not rejected but makes the upstream fail with
+/// `500 server_error` (`\x00` and `\u0000` are accepted).
 ///
 /// This is deliberately NOT a `regex::Regex::new` compile test. That
 /// engine also rejects backreferences, possessive quantifiers and
@@ -1384,6 +1391,20 @@ fn pattern_is_unsupported(pattern: &str) -> bool {
     LOOKAROUND.iter().any(|group| pattern.contains(group))
         || pattern.contains("\\p{")
         || pattern.contains("\\P{")
+        || has_null_escape(pattern)
+}
+
+/// True if `pattern` contains a `\0` escape: a backslash that is not itself
+/// escaped, followed by `0`. `\\0` (an escaped backslash, then a literal `0`)
+/// is not one.
+fn has_null_escape(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.next() == Some('0') {
+            return true;
+        }
+    }
+    false
 }
 
 /// True if this object schema declares itself to be a JSON `object`.

@@ -2811,6 +2811,44 @@ fn sanitize_tool_schema_drops_unicode_property_pattern() {
     assert!(out["properties"]["name"].get("pattern").is_none());
 }
 
+/// Rule 11 also covers the `\0` null escape. It is not rejected, it crashes
+/// the upstream: Claude Code's `Artifact` tool declares `file_paths` items
+/// with `^[^\0]*$`, and every request carrying the tool got
+/// `500 server_error` (live, 2026-12-01; `\x00` is accepted).
+#[test]
+fn sanitize_tool_schema_drops_null_escape_pattern() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "file_paths": {
+                "type": "array",
+                "items": {"type": "string", "pattern": r"^[^\0]*$"},
+            },
+        },
+    });
+    let out = sanitize_tool_schema(schema, None);
+    assert!(
+        out["properties"]["file_paths"]["items"]
+            .get("pattern")
+            .is_none(),
+        "null-escape pattern must be dropped: {out}"
+    );
+}
+
+/// `\x00`, `\u0000` and an escaped backslash before a `0` are not null
+/// escapes and must keep their constraint.
+#[test]
+fn sanitize_tool_schema_keeps_patterns_that_are_not_null_escapes() {
+    for good in [r"^[^\x00]*$", r"^[^\u0000]*$", r"^\\0$", r"^a0b$"] {
+        let schema = json!({
+            "type": "object",
+            "properties": {"v": {"type": "string", "pattern": good}},
+        });
+        let out = sanitize_tool_schema(schema, None);
+        assert_eq!(out["properties"]["v"]["pattern"], good);
+    }
+}
+
 /// Regression test for the `Artifact` tool. The upstream does not
 /// reject this shape, it gives up on it: `status: "incomplete"`,
 /// `incomplete_details.reason: "max_output_tokens"`, an empty
