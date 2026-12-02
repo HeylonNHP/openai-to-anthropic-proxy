@@ -17,6 +17,14 @@ build, same evidence class as section H.
 Section J (2026-11-27) is an earlier client-versus-proxy comparison, kept
 under its own letter so its entries do not collide with section I's.
 
+A 2026-12-02 pass read the installed Claude Code CLI's (v2.1.334) embedded
+JavaScript with GNU `strings` and added section K. The binary is a native PE
+and ripgrep stops at its first NUL byte, so `strings` was used instead; the
+dump is not kept. Same evidence class as sections H and I: a static reading
+of one client version, not a behavioural test. Section K's entries are
+numbered **K1–K3** and correspond to **G12–G14** in
+`WEB_SEARCH_ALIGNMENT.md`, which holds the full research and the phasing.
+
 **Before you start any item:**
 
 - Line references come from the research and may have drifted. Re-check each
@@ -1319,6 +1327,116 @@ proof. Whether an upstream rejects a given shape was not tested.
 
 ---
 
+## K. From the 2026-12-02 pass: the installed 2.1.334 client, read statically
+
+Source: a `strings` dump of the installed Claude Code CLI's (v2.1.334)
+embedded JavaScript, searched for the web-search markers and then read in
+full where the surrounding logic mattered. Same evidence class as sections H
+and I — a static reading of one client version, not a behavioural test, and
+no request was made against a live endpoint.
+
+These three entries correspond to **G12–G14** in `WEB_SEARCH_ALIGNMENT.md`,
+which holds the full research, the quotations and the phasing. The
+numbering differs on purpose: this file's letters are per-section, and
+section G's G1–G10 are taken.
+
+- [ ] **K1. The forced `web_search` tool choice is downgraded to `auto`**
+  - Where: `src/translate.rs` (`map_tool_choice`), `src/proxy.rs`
+    (`build_outbound`)
+  - Client: the CLI's search sub-request now declares
+    `{ type: "web_search_20250305", name: "web_search", allowed_domains,
+    blocked_domains, max_uses: 8 }` and asks for
+    `toolChoice: { type: "tool", name: "web_search" }` — the tool is
+    **forced**, where the 2.1.332 capture in issue #113001 showed
+    `"auto"`. The point of the sub-request is that a search *must* happen:
+    the outer `WebSearch` call cannot be answered without one.
+  - Problem: the proxy cannot pass that through with the upstream's native
+    search. `map_tool_choice` maps `ToolChoice::Tool { name: "web_search" }`
+    to `ResponsesToolChoice::Simple("auto")`, because the Responses API
+    distinguishes function tools (`{type: "function", name: …}`) from
+    built-ins (`{type: "web_search"}`, no name) and rejects a
+    function-shaped choice that names a built-in.
+  - Impact: on the upstream-native path a *forced* search becomes an
+    *optional* one. The upstream model may answer without searching, and the
+    outer `WebSearch` call then returns nothing — the same silent failure
+    issue #113001 warns about, reached by a different route. The
+    proxy-native search is unaffected in the same way: it is offered as the
+    `proxy_web_search` function tool, so the forced name has to be
+    re-pointed at it.
+  - Fix: an operator decision, not a rename. Either force the nearest thing
+    the Responses API allows, or document that this path cannot honour a
+    forced search. At minimum, stop downgrading it silently. Extends **D7**,
+    which already records the `tool_choice` downgrade.
+  - Severity: medium (silent loss of the search, no error).
+
+- [ ] **K2. The `oap1:` prefix defeats Claude Code's snippet detection**
+  - Where: `src/tools/web_search/history.rs` (`encode`),
+    `src/tools/web_search/protocol.rs`
+  - Client: the CLI decides whether a result's `encrypted_content` is a
+    readable snippet or an opaque blob with a regular expression:
+    `Wa = /^[\w+/=-]*$/`, applied as
+    `snippet: Wa.test(he.encrypted_content) ? "" : he.encrypted_content`.
+    `\w` is `[A-Za-z0-9_]`, plus `+`, `/`, `=` and `-`. Anthropic's own blob
+    is base64-shaped, so it matches and the snippet is dropped.
+  - Problem: the proxy's own blob is `"oap1:" + base64(...)`, and the `:`
+    is **not** in the class — so the test **fails** and the whole blob is
+    taken as the snippet.
+  - Impact: in the branch that reads snippets (`webSearchResultsOnly`), the
+    model would be handed the proxy's base64 blob as if it were the page
+    text. Noise at best, and a prompt-injection channel at worst, since the
+    blob is not the prose a reader would scrutinise. *Unverified:* a reading
+    of the code path, not an observation; the `webSearchResultsOnly` flag's
+    origin was not traced.
+  - Fix: make the blob base64-shaped by moving the marker inside the
+    encoded payload, or stop overloading `encrypted_content` with the page
+    text at all. See **K3** for why the second option is the better one.
+  - Severity: medium (conditional on the flag's use), low otherwise.
+
+- [ ] **K3. The proxy's blob is not an Anthropic blob, and the CLI validates it**
+  - Where: `src/tools/web_search/history.rs` (`encode`),
+    `src/tools/web_search/protocol.rs`
+  - Client: the CLI knows the API's blob formats and validates them. The
+    binary carries three validation messages: "invalid encrypted_content in
+    search_result block", "invalid encrypted_index in text block", and
+    "failed to decrypt web search result content". So it expects
+    `encrypted_content` to be an Anthropic blob it can decrypt, and reports
+    a specific failure when it is not. The proxy's `oap1:` blob is not one.
+  - Problem: this sharpens **G10** ("the proxy-native search's
+    `encrypted_content` is not an Anthropic blob") from a conversation-
+    portability limitation into something with a **client-visible failure
+    mode**. *Unverified:* whether the validation runs on the sub-request's
+    reply — where the proxy's blocks arrive — or only on blocks from the API
+    proper, was not traced.
+  - Fix: the same direction as K2's better option — carry the proxy's text
+    in a field of its own and leave `encrypted_content` a well-formed opaque
+    value. That changes the replay format, so it touches `history.rs`,
+    `protocol.rs` and `format.rs`.
+  - Severity: medium if the validation reaches the sub-request's reply,
+    otherwise low.
+
+### Updates to earlier entries
+
+- **D7 (native `web_search` options):** the 2.1.334 client *does* forward
+  the model's per-call `allowed_domains` / `blocked_domains` onto the server
+  declaration, so the loss recorded there is live rather than hypothetical —
+  the proxy receives a block list and discards it with only a `warn`. The
+  `tool_choice` half of D7 is **K1**.
+- **G9 (upstream-signalled results have no `encrypted_content`):** still
+  open. The 2.1.334 client reads `title` and `url` from a result and never
+  reads `encrypted_content`, so the empty field costs nothing for Claude
+  Code — but see **K3** for the validation angle.
+- **G10 (`encrypted_content` is not an Anthropic blob):** still open, and
+  **K3** adds the client-visible failure mode.
+- **I15 (the renderer maps result entries directly):** confirmed at 2.1.334.
+  The reader maps `content[]` to `{ title, url }` only, counts
+  `max(server_tool_use, web_search_tool_result)`, and never reads
+  `usage.server_tool_use.web_search_requests` — the "Did N searches" line
+  comes from its own count. This resolves the tension with issue #78261's
+  TUI observation: one is about what the CLI *reads*, the other about what
+  it *shows*.
+
+---
+
 
 ## Not planned (inherent or out of scope)
 
@@ -1360,3 +1478,10 @@ first byte.
 Section I came from the 2026-11-28 pass (decompiled client + source
 re-read). Its medium entries are done. I6–I9 are catalogue-and-warn work in
 the D2/D4/D5 vein.
+
+Section K came from the 2026-12-02 pass (the installed 2.1.334 client, read
+statically). K1 is the sharpest of the three: it turns a *forced* search into
+an optional one on the upstream-native path, silently. K2 and K3 belong with
+G9 and G10 — all four are about what the proxy puts in `encrypted_content` —
+so they are worth doing as one piece. The full research, the phasing and the
+open questions live in `WEB_SEARCH_ALIGNMENT.md`.
