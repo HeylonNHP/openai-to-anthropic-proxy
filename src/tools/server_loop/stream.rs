@@ -41,12 +41,14 @@
 // clippy; they must be `pub(crate)` because they name `proxy::Attempt`.
 #![allow(clippy::redundant_pub_crate)]
 
+use std::future::Future;
 use std::time::Duration;
 
 use axum::response::Response;
 use bytes::Bytes;
 use futures_util::Stream;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tracing::Instrument;
 
 use crate::anthropic::{Message, ResponseContentBlock, StreamEvent};
 use crate::error::AppError;
@@ -81,8 +83,17 @@ pub(crate) async fn respond(
 ) -> Result<Streamed, AppError> {
     let placeholder = placeholder_message(&attempt.req.model);
     let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(run_turn(attempt, tools, tx));
+    spawn_turn(run_turn(attempt, tools, tx));
     start(rx, placeholder, crate::early_start::START_AFTER).await
+}
+
+/// Spawn the turn's task, keeping the request's span.
+///
+/// A spawned task does not inherit the span of the code that spawned it, and
+/// the request id lives in that span: without this, every line the turn
+/// writes — the executor runs, the upstream calls — would name no request.
+fn spawn_turn(task: impl Future<Output = ()> + Send + 'static) {
+    tokio::spawn(task.instrument(tracing::Span::current()));
 }
 
 /// Wait for the first executor run, but no longer than `start_after`: past
@@ -142,6 +153,11 @@ fn loop_events(rx: UnboundedReceiver<LoopEvent>) -> impl Stream<Item = Bytes> + 
         rx,
         next_index: 0,
         done: false,
+        // The body is polled by the server, outside the request's task, so
+        // the request's span is not current while it runs. It is carried in
+        // here and entered again for every line the body writes: without it
+        // the chunks would name no request.
+        span: tracing::Span::current(),
     };
     futures_util::stream::unfold(state, |mut state| async move {
         if state.done {
@@ -185,7 +201,7 @@ fn loop_events(rx: UnboundedReceiver<LoopEvent>) -> impl Stream<Item = Bytes> + 
             }
         };
         let bytes = encode_sse_events(&events);
-        log_sent_to_client(&bytes);
+        state.span.in_scope(|| log_sent_to_client(&bytes));
         Some((bytes, state))
     })
 }
@@ -223,6 +239,10 @@ struct LoopSource {
     next_index: u32,
     /// Set once a terminal event has been yielded: nothing follows it.
     done: bool,
+    /// The request's span, entered again for every line the body writes: the
+    /// body is polled outside the request's task, so the span is not current
+    /// while it runs.
+    span: tracing::Span,
 }
 
 /// The events for `blocks`, numbering them from `*next_index`.

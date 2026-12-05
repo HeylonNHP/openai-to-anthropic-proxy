@@ -2,6 +2,7 @@ use super::*;
 use crate::anthropic::{StopReason, Usage};
 use futures_util::StreamExt;
 use serde_json::json;
+use std::sync::{Arc, Mutex};
 
 fn raw(kind: &str) -> ResponseContentBlock {
     ResponseContentBlock::Raw(json!({"type": kind}))
@@ -41,6 +42,48 @@ fn chunk_text(chunk: &Bytes) -> String {
 /// The next encoded chunk of a `loop_events` stream.
 async fn next_bytes(stream: &mut (impl Stream<Item = Bytes> + Unpin)) -> Option<String> {
     stream.next().await.map(|chunk| chunk_text(&chunk))
+}
+
+/// A writer that keeps what was logged, so a test can read it back.
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// A subscriber that keeps what is logged, and the guard that keeps it the
+/// current one: the guard has to live as long as the logging does, which
+/// spans an `await` in the tests below.
+fn capture_logs() -> (Capture, tracing::subscriber::DefaultGuard) {
+    let capture = Capture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(capture.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    (capture, guard)
+}
+
+/// What the capture holds, as one string.
+fn logged(capture: &Capture) -> String {
+    String::from_utf8(capture.0.lock().unwrap().clone()).unwrap()
 }
 
 #[test]
@@ -347,4 +390,50 @@ fn a_long_chunk_is_cut_at_a_character_boundary_and_says_so() {
     let cut = truncate_for_log(&text);
     assert!(cut.contains("… [+"), "{cut}");
     assert!(cut.len() < text.len());
+}
+
+/// The request id lives in the request's span, and a spawned task does not
+/// inherit the span of the code that spawned it: without the span the turn
+/// would write every line — the executor runs, the upstream calls — without
+/// naming the request that caused them.
+#[tokio::test]
+async fn the_spawned_turn_logs_under_the_request_span() {
+    let (capture, _guard) = capture_logs();
+    let request = tracing::info_span!("req", id = 7);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+
+    request.in_scope(|| {
+        spawn_turn(async move {
+            tracing::debug!("the turn ran");
+            let _ = tx.send(());
+        })
+    });
+    rx.await.expect("the turn ran");
+
+    let lines = logged(&capture);
+    assert!(
+        lines.contains("req{id=7}"),
+        "the spawned turn lost the request's span: {lines}"
+    );
+}
+
+/// The response body is polled by the server, outside the request's task: the
+/// stream has to carry the request's span, or its chunks name no request.
+#[tokio::test]
+async fn the_body_stream_logs_its_chunks_under_the_request_span() {
+    let (capture, _guard) = capture_logs();
+    let request = tracing::info_span!("req", id = 7);
+    let (tx, rx) = mpsc::unbounded_channel();
+    tx.send(LoopEvent::Blocks(vec![text("answer")])).unwrap();
+
+    // The stream is made inside the request's span, and polled outside it.
+    let mut stream = request.in_scope(|| Box::pin(loop_events(rx)));
+    let chunk = next_bytes(&mut stream).await.unwrap();
+    assert!(chunk.contains("answer"), "{chunk}");
+
+    let lines = logged(&capture);
+    assert!(
+        lines.contains("req{id=7}"),
+        "the body stream lost the request's span: {lines}"
+    );
 }
