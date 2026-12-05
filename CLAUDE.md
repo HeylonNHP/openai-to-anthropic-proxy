@@ -101,6 +101,7 @@ output. Log with `tracing` instead.
 | `CONFIGURATION.md` | Every `proxy.json` option with its environment variable, plus the Claude Code settings that point at the proxy |
 | `proxy.json-guide.md` | The deep dives: edge cases, invalid-value handling, per-tool semantics |
 | `proxy.json.example` | A filled-in example config (keep it in sync with the guide) |
+| `PROXY_FAULTS.md` | Open defects found by auditing the production logs, with evidence and a fix order |
 | `src/tools/server_loop/README.md` | The shared server-tool loop |
 | `src/tools/web_search/README.md` | The proxy-native web search |
 

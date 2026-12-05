@@ -435,8 +435,10 @@ This is a planning note for future changes. It is separate from the current
 
 Everything else is either a user-facing feature (see the "out of scope" list
 above), deployment work on the Pi (tracked in
-[`ADVISOR_FAULTS.md`](./ADVISOR_FAULTS.md#still-open)), or an Anthropic-API
-fidelity gap (tracked in [`ANTHROPIC_GAPS.md`](./ANTHROPIC_GAPS.md)).
+[`ADVISOR_FAULTS.md`](./ADVISOR_FAULTS.md#still-open)), a defect found by
+auditing the production logs (tracked in
+[`PROXY_FAULTS.md`](./PROXY_FAULTS.md)), or an Anthropic-API fidelity gap
+(tracked in [`ANTHROPIC_GAPS.md`](./ANTHROPIC_GAPS.md)).
 
 ### De-prioritise for now
 - TLS termination: better handled by a reverse proxy (Caddy/nginx/Traefik).
