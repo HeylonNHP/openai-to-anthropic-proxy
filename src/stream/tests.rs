@@ -1,12 +1,47 @@
 use super::*;
+use crate::repair::ToolSchemaRegistry;
 use crate::responses::{
     IncompleteDetails, InputTokensDetails, OutputContentPart, OutputItem, ResponsesResponse,
     ResponsesUsage,
 };
 use serde_json::json;
+use std::sync::{Arc, Mutex};
 
 fn msg_id() -> String {
     "msg_test".into()
+}
+
+/// A writer that keeps what is logged, so a test can read it back.
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
+
+/// What `f` logs, as one string.
+fn logged(f: impl FnOnce()) -> String {
+    let capture = Capture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(capture.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    tracing::subscriber::with_default(subscriber, f);
+    String::from_utf8(capture.0.lock().unwrap().clone()).unwrap()
 }
 
 fn model() -> String {
@@ -172,7 +207,7 @@ fn refusal_delta(output_index: u32, text: &str) -> ResponsesStreamEvent {
 
 #[test]
 fn text_stream_emits_message_start_then_text_deltas_then_stop() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&message_item_added(0));
     let evs = t.feed_event(&output_text_delta(0, "Hello"));
@@ -209,7 +244,7 @@ fn text_stream_emits_message_start_then_text_deltas_then_stop() {
 
 #[test]
 fn tool_call_stream_emits_tool_use_block() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
 
     let evs = t.feed_event(&function_call_added(0, "call_1", "get_weather"));
@@ -283,7 +318,7 @@ fn tool_call_stream_emits_tool_use_block() {
 
 #[test]
 fn text_then_tool_call_closes_text_first() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&message_item_added(0));
     t.feed_event(&output_text_delta(0, "Let me check."));
@@ -318,7 +353,7 @@ fn text_then_tool_call_closes_text_first() {
 
 #[test]
 fn parallel_tool_calls_close_in_output_index_order() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&function_call_added(0, "call_a", "tool_a"));
     let _ = t.feed_event(&function_call_added(1, "call_b", "tool_b"));
@@ -342,7 +377,7 @@ fn parallel_tool_calls_close_in_output_index_order() {
 
 #[test]
 fn reasoning_item_emits_thinking_block() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
 
     let evs = t.feed_event(&reasoning_item_added(0));
@@ -411,6 +446,59 @@ fn reasoning_item_emits_thinking_block() {
     assert!(matches!(closing[3], StreamEvent::MessageStop {}));
 }
 
+/// Anthropic returns no `thinking` block when the request disabled
+/// thinking, so the proxy must not hand one back either: the upstream's
+/// reasoning is dropped on the way to the client.
+#[test]
+fn a_client_that_disabled_thinking_gets_no_thinking_block() {
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), true);
+    t.feed_event(&created_event());
+
+    // The reasoning item opens no block.
+    let evs = t.feed_event(&reasoning_item_added(0));
+    assert!(evs.is_empty(), "no thinking block: {evs:?}");
+
+    // Its summary has nowhere to go — and that is not a dangling delta.
+    let evs = t.feed_event(&reasoning_summary_delta(0, "step 1 "));
+    assert!(evs.is_empty(), "no thinking delta: {evs:?}");
+
+    // The signature goes with the rest of the reasoning.
+    let evs = t.feed_event(&reasoning_item_done(0, "opaque-sig"));
+    assert!(evs.is_empty(), "no signature: {evs:?}");
+
+    // The text block takes index 0: the reasoning block's index is not
+    // taken, so the blocks the client does see are numbered without a gap.
+    let evs = t.feed_event(&message_item_added(1));
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    match &evs[0] {
+        StreamEvent::ContentBlockStart {
+            index,
+            content_block,
+        } => {
+            assert_eq!(*index, 0);
+            assert!(matches!(content_block, ContentBlockKind::Text { .. }));
+        }
+        _ => panic!("expected content_block_start Text"),
+    }
+}
+
+/// The reasoning that is dropped on the way to the client must not be
+/// reported as a dangling one: the delta was dropped on purpose.
+#[test]
+fn a_dropped_reasoning_delta_is_not_reported_as_dangling() {
+    let lines = logged(|| {
+        let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), true);
+        t.feed_event(&created_event());
+        t.feed_event(&reasoning_item_added(0));
+        t.feed_event(&reasoning_summary_delta(0, "step 1 "));
+    });
+
+    assert!(
+        !lines.contains("dangling"),
+        "the dropped reasoning was reported as dangling: {lines}"
+    );
+}
+
 #[test]
 fn empty_signature_skips_signature_delta() {
     // Some upstreams send a `done` event with an empty
@@ -418,7 +506,7 @@ fn empty_signature_skips_signature_delta() {
     // with a plain `ContentBlockStop` and no SignatureDelta —
     // emitting an empty `SignatureDelta { signature: "" }` would
     // be a confusing no-op on the wire.
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     let evs = t.feed_event(&reasoning_item_added(0));
     assert!(matches!(evs[0], StreamEvent::ContentBlockStart { .. }));
@@ -454,7 +542,7 @@ fn empty_signature_skips_signature_delta() {
 
 #[test]
 fn late_reasoning_item_after_text_closes_text_first() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&message_item_added(0));
     t.feed_event(&output_text_delta(0, "intro"));
@@ -478,7 +566,7 @@ fn late_reasoning_item_after_text_closes_text_first() {
 
 #[test]
 fn incomplete_response_max_tokens_maps_to_max_tokens() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&message_item_added(0));
     t.feed_event(&output_text_delta(0, "a bit"));
@@ -499,7 +587,7 @@ fn incomplete_response_max_tokens_maps_to_max_tokens() {
 fn incomplete_response_content_filter_maps_to_refusal() {
     // A safety filter stopped the generation: Anthropic reports the same
     // thing as `refusal`.
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&message_item_added(0));
     t.feed_event(&output_text_delta(0, "a bit"));
@@ -517,7 +605,7 @@ fn incomplete_response_content_filter_maps_to_refusal() {
 fn a_refusal_event_reports_the_refusal_stop_reason() {
     // The upstream declined mid-stream and the terminal response does not
     // repeat it: the wire event alone must be enough.
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&message_item_added(0));
     t.feed_event(&refusal_delta(0, "I won't do that"));
@@ -533,7 +621,7 @@ fn a_refusal_event_reports_the_refusal_stop_reason() {
 
 #[test]
 fn a_refusal_event_is_marked_the_same_way_the_buffered_path_marks_it() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&message_item_added(0));
     let evs = t.feed_event(&refusal_delta(0, "I won't do that"));
@@ -552,7 +640,7 @@ fn a_refusal_event_is_marked_the_same_way_the_buffered_path_marks_it() {
 
 #[test]
 fn a_refusal_is_marked_once_per_part() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&message_item_added(0));
     t.feed_event(&refusal_delta(0, "I won't "));
@@ -572,7 +660,7 @@ fn a_refusal_is_marked_once_per_part() {
 
 #[test]
 fn multiple_streaming_web_searches_get_unique_ids_and_accurate_usage() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
 
     let first = t.feed_event(&ResponsesStreamEvent::OutputItemAdded {
@@ -630,7 +718,7 @@ fn multiple_streaming_web_searches_get_unique_ids_and_accurate_usage() {
 }
 #[test]
 fn failed_response_surfaces_error() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     let mut r = base_response("failed");
     r.error = Some(crate::responses::ResponsesError {
@@ -654,7 +742,7 @@ fn failed_response_closes_open_text_block_before_error() {
     // matching `content_block_stop`, leaving the Anthropic client
     // with a half-streamed response. The translator must now
     // close the block first.
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&message_item_added(0));
     t.feed_event(&output_text_delta(0, "partial output"));
@@ -696,7 +784,7 @@ fn top_level_error_closes_open_tool_block_before_error() {
     // Same regression as above, but via a FunctionCall instead of
     // a text block, and triggered by the top-level `Error` SSE
     // event (not `Failed`).
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     // Open a tool_use block.
     let tool_added = ResponsesStreamEvent::OutputItemAdded {
@@ -737,7 +825,7 @@ fn top_level_error_closes_open_tool_block_before_error() {
 
 #[test]
 fn usage_in_completed_event_is_captured() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&message_item_added(0));
     t.feed_event(&output_text_delta(0, "x"));
@@ -755,7 +843,7 @@ fn usage_in_completed_event_is_captured() {
 
 #[test]
 fn completed_event_usage_includes_cache_fields() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&message_item_added(0));
     t.feed_event(&output_text_delta(0, "x"));
@@ -789,7 +877,7 @@ fn completed_event_usage_includes_cache_fields() {
 
 #[test]
 fn finish_without_start_emits_message_start_first() {
-    let t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     let evs = t.finish();
     assert_eq!(evs.len(), 3);
     assert!(matches!(evs[0], StreamEvent::MessageStart { .. }));
@@ -799,7 +887,7 @@ fn finish_without_start_emits_message_start_first() {
 
 #[test]
 fn feed_after_finish_is_noop() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&message_item_added(0));
     let _ = t.feed_event(&completed_event("completed"));
@@ -813,7 +901,8 @@ fn created_event_replaces_msg_id_but_keeps_the_clients_model() {
     let mut t = StreamTranslator::new(
         "synthetic".into(),
         "inbound".into(),
-        crate::repair::ToolSchemaRegistry::new(),
+        ToolSchemaRegistry::new(),
+        false,
     );
     let ev = ResponsesStreamEvent::Created {
         response: ResponsesResponse {
@@ -846,7 +935,8 @@ fn created_event_usage_surfaces_in_message_start() {
     let mut t = StreamTranslator::new(
         "synthetic".into(),
         "inbound".into(),
-        crate::repair::ToolSchemaRegistry::new(),
+        ToolSchemaRegistry::new(),
+        false,
     );
     let ev = ResponsesStreamEvent::Created {
         response: ResponsesResponse {
@@ -886,7 +976,7 @@ fn created_event_usage_surfaces_in_message_start() {
 
 #[test]
 fn dangling_args_delta_is_dropped() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     // No tool use opened yet.
     let evs = t.feed_event(&function_call_args_delta(0, "ignored"));
@@ -895,7 +985,7 @@ fn dangling_args_delta_is_dropped() {
 
 #[test]
 fn dangling_thinking_delta_is_dropped() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     let evs = t.feed_event(&reasoning_summary_delta(0, "ignored"));
     assert!(evs.is_empty());
@@ -903,7 +993,7 @@ fn dangling_thinking_delta_is_dropped() {
 
 #[test]
 fn empty_text_delta_is_dropped() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&message_item_added(0));
     let evs = t.feed_event(&output_text_delta(0, ""));
@@ -912,7 +1002,7 @@ fn empty_text_delta_is_dropped() {
 
 #[test]
 fn empty_args_delta_is_dropped() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&function_call_added(0, "call_1", "tool"));
     let evs = t.feed_event(&function_call_args_delta(0, ""));
@@ -921,14 +1011,14 @@ fn empty_args_delta_is_dropped() {
 
 #[test]
 fn unknown_event_is_dropped() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     let evs = t.feed_event(&ResponsesStreamEvent::Unknown);
     assert!(evs.is_empty());
 }
 
 #[test]
 fn top_level_error_event_routes_through_emit_error() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     let evs = t.feed_event(&ResponsesStreamEvent::Error {
         code: Some("server_error".into()),
@@ -944,7 +1034,7 @@ fn emit_error_closes_open_content_blocks_before_error() {
     // Regression: an upstream error SSE that arrives after a
     // content_block_start must emit content_block_stop before the
     // error event, otherwise the client sees an unbalanced block.
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&message_item_added(0));
     let _ = t.feed_event(&output_text_delta(0, "partial"));
@@ -974,7 +1064,7 @@ fn emit_error_closes_open_content_blocks_before_error() {
 /// so closing a call on repaired fragments would run it on a guess.
 #[test]
 fn an_error_leaves_a_call_without_its_arguments_unclosed() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&function_call_added(0, "call_1", "get_weather"));
     let _ = t.feed_event(&function_call_args_delta(0, r#"{"loc"#));
@@ -999,7 +1089,7 @@ fn an_error_leaves_a_call_without_its_arguments_unclosed() {
 /// not take it back.
 #[test]
 fn an_error_still_closes_a_call_whose_arguments_arrived_in_full() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&function_call_added(0, "call_1", "get_weather"));
     let _ = t.feed_event(&function_call_args_delta(0, r#"{"location":"Sydney"}"#));
@@ -1023,7 +1113,7 @@ fn an_error_still_closes_a_call_whose_arguments_arrived_in_full() {
 /// around it are closed as before.
 #[test]
 fn an_error_closes_open_text_but_not_the_unfinished_call() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&message_item_added(0));
     let _ = t.feed_event(&output_text_delta(0, "hello"));
@@ -1061,7 +1151,7 @@ fn web_search_call_added(output_index: u32) -> ResponsesStreamEvent {
 /// producing "Did 0 searches".
 #[test]
 fn web_search_call_emits_server_tool_use_and_result_blocks() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
 
     // The `web_search_call` item alone emits only the `server_tool_use`
@@ -1151,7 +1241,7 @@ fn web_search_call_emits_server_tool_use_and_result_blocks() {
 /// "No links found.".
 #[test]
 fn web_search_citations_from_annotation_events_populate_result_block() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
 
     // 1. web_search_call item -> server_tool_use block.
@@ -1213,7 +1303,7 @@ fn web_search_citations_from_annotation_events_populate_result_block() {
 
 #[test]
 fn duplicate_web_search_citations_are_emitted_once_in_arrival_order() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     let _ = t.feed_event(&web_search_call_added(0));
     let _ = t.feed_event(&message_item_added(1));
@@ -1274,7 +1364,7 @@ fn duplicate_web_search_citations_are_emitted_once_in_arrival_order() {
 /// web search as a function tool rather than via a `web_search_call`.
 #[test]
 fn web_search_function_call_emits_blocks_then_tool_use() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
 
     // server_tool_use start+stop, then the tool_use block start. The
@@ -1329,7 +1419,7 @@ fn a_client_web_search_function_call_does_not_emit_search_blocks() {
     for name in ["WebSearch", "web_search"] {
         let mut registry = crate::repair::ToolSchemaRegistry::new();
         registry.insert(name.into(), serde_json::json!({"type": "object"}));
-        let mut t = StreamTranslator::new(msg_id(), model(), registry);
+        let mut t = StreamTranslator::new(msg_id(), model(), registry, false);
         t.feed_event(&created_event());
 
         let evs = t.feed_event(&function_call_added(0, "call_1", name));
@@ -1361,7 +1451,7 @@ fn a_client_web_search_function_call_does_not_emit_search_blocks() {
 /// so the name-based detection doesn't over-trigger.
 #[test]
 fn non_web_search_function_call_does_not_emit_search_blocks() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
 
     let evs = t.feed_event(&function_call_added(0, "call_1", "get_weather"));
@@ -1400,6 +1490,7 @@ fn continuation(first_index: u32) -> StreamTranslator {
         crate::repair::ToolSchemaRegistry::default(),
         first_index,
         vec!["internal".to_owned()],
+        false,
     )
 }
 
@@ -1474,7 +1565,7 @@ fn a_truncated_tool_call_keeps_the_parameters_that_were_finished() {
     // API keeps the parameters that were finished and drops the one
     // that was still being written, so the client sees the same shape
     // here — not `{}`, which would look like a valid empty call.
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&function_call_added(0, "call_1", "write_file"));
     t.feed_event(&function_call_args_delta(
@@ -1518,7 +1609,7 @@ fn a_truncated_call_from_a_completed_stream_still_reports_max_tokens() {
     // says. `max_tokens` is the honest stop reason, and it is the
     // signal the client keys on to retry with a bigger budget — a
     // `tool_use` stop reason would tell it to run the call.
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     t.feed_event(&created_event());
     t.feed_event(&function_call_added(0, "call_1", "write_file"));
     let evs = t.feed_event(&function_call_args_done(
@@ -1578,8 +1669,7 @@ fn a_streamed_call_missing_from_the_terminal_output_still_ends_tool_use() {
         ),
         (incomplete_event("max_output_tokens"), StopReason::MaxTokens),
     ] {
-        let mut t =
-            StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+        let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
         t.feed_event(&created_event());
         t.feed_event(&function_call_added(0, "call_1", "get_weather"));
         t.feed_event(&function_call_args_done(0, "{}"));
@@ -1614,8 +1704,7 @@ fn cache_counts_reported_early_survive_a_silent_terminal_event() {
     let no_details = base_response("completed");
 
     for terminal in [Some(no_usage), Some(no_details), None] {
-        let mut t =
-            StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+        let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
         t.feed_event(&ResponsesStreamEvent::Created {
             response: created.clone(),
         });
@@ -1636,7 +1725,7 @@ fn cache_counts_reported_early_survive_a_silent_terminal_event() {
 
 #[test]
 fn a_message_opened_early_is_not_opened_again() {
-    let mut t = StreamTranslator::new(msg_id(), model(), crate::repair::ToolSchemaRegistry::new());
+    let mut t = StreamTranslator::new(msg_id(), model(), ToolSchemaRegistry::new(), false);
     assert!(matches!(
         t.start_message(),
         Some(StreamEvent::MessageStart { .. })

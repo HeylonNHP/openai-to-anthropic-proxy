@@ -74,7 +74,7 @@ fn intermediate_blocks_drop_only_the_internal_calls() {
         call_item("tool_a", "c1", "{}"),
         call_item("Bash", "c2", r#"{"command":"ls"}"#),
     ]);
-    let blocks = intermediate_blocks(&resp, &ToolSchemaRegistry::new(), &["tool_a"]);
+    let blocks = intermediate_blocks(&resp, &ToolSchemaRegistry::new(), &["tool_a"], false);
     assert_eq!(blocks.len(), 1);
     assert!(matches!(&blocks[0], ResponseContentBlock::ToolUse { name, .. } if name == "Bash"));
 }

@@ -148,6 +148,13 @@ Resolution precedence for a single request:
 2. `output_config.effort` → `effort_map` map
 3. no explicit signal → fixed per-model resolution above
 
+**The reply is decided separately.** `thinking_disabled` says what the
+upstream is *asked* for. Whether the reply carries a `thinking` block is
+decided by the client's own request, not by this config: a client that sent
+`thinking: {"type": "disabled"}` gets no `thinking` block back, whatever the
+upstream answered. The upstream's reasoning is still replayed to it on the
+next turn, and the usage figures still report what it really generated.
+
 A useful rule: if a model gets renamed by `model_aliases.map`, key the
 reasoning entries by the renamed upstream model, not the Claude-facing name.
 That way an aliased request lands on the right effort automatically.

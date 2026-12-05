@@ -53,6 +53,9 @@ pub(crate) struct RunContext<'a> {
     pub model: String,
     /// The client's tool schemas, to repair its tool calls' arguments.
     pub registry: ToolSchemaRegistry,
+    /// The client asked for no thinking: the run's reasoning must not
+    /// reach it as a `thinking` block.
+    pub thinking_disabled: bool,
     /// The loop's own tools, which the client must not see.
     pub hidden: &'a [&'static str],
 }
@@ -80,6 +83,7 @@ where
         ctx.registry,
         out.next_index(),
         ctx.hidden.iter().map(|name| (*name).to_owned()).collect(),
+        ctx.thinking_disabled,
     );
     let mut items = Items::default();
     let result = read(&mut events, out, &mut translator, &mut items).await;
@@ -124,6 +128,10 @@ pub(crate) async fn collect(
         msg_id: String::new(),
         model,
         registry,
+        // The events are discarded, and the response they describe keeps the
+        // upstream's reasoning item: the server-tool loop replays it
+        // upstream, which is a different matter from what the client sees.
+        thinking_disabled: false,
         hidden: &[],
     };
     consume(events, &mut Emitter::new(None), ctx)

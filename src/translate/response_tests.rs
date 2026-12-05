@@ -38,6 +38,7 @@ fn text_response_maps_to_message() {
     let out = responses_to_anthropic(
         &fixture_response(),
         &crate::repair::ToolSchemaRegistry::new(),
+        false,
     );
     assert_eq!(out.id, "msg_resp_abc123");
     assert_eq!(out.r#type, "message");
@@ -74,7 +75,7 @@ fn function_call_becomes_tool_use_block() {
             arguments: r#"{"location":"SF"}"#.into(),
         },
     ];
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     assert_eq!(out.stop_reason, Some(StopReason::ToolUse));
     assert_eq!(out.content.len(), 2);
     match &out.content[0] {
@@ -101,7 +102,7 @@ fn tool_only_response_has_no_text_block() {
         name: "noop".into(),
         arguments: "{}".into(),
     }];
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     // Just the tool_use; no empty text block.
     assert_eq!(out.content.len(), 1);
     assert!(matches!(
@@ -124,7 +125,7 @@ fn malformed_tool_arguments_become_empty_object() {
         name: "bad".into(),
         arguments: "not valid json".into(),
     }];
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     match &out.content[0] {
         ResponseContentBlock::ToolUse { input, .. } => {
             assert_eq!(input, &serde_json::json!({}));
@@ -151,7 +152,7 @@ fn truncated_tool_arguments_keep_the_parameters_that_were_finished() {
         name: "write_file".into(),
         arguments: r#"{"path":"/tmp/x","content":"half a sen"#.into(),
     }];
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     match &out.content[0] {
         ResponseContentBlock::ToolUse { input, .. } => {
             assert_eq!(input, &serde_json::json!({"path": "/tmp/x"}));
@@ -185,7 +186,7 @@ fn reasoning_item_becomes_thinking_block() {
             }],
         },
     ];
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     assert_eq!(out.content.len(), 2);
     match &out.content[0] {
         ResponseContentBlock::Thinking {
@@ -204,13 +205,60 @@ fn reasoning_item_becomes_thinking_block() {
 }
 
 #[test]
+fn a_client_that_disabled_thinking_gets_no_thinking_block() {
+    let mut resp = fixture_response();
+    resp.output = vec![
+        OutputItem::Reasoning {
+            id: Some("rs_x".into()),
+            summary: vec![crate::responses::ReasoningSummaryText {
+                text: "thinking out loud".into(),
+                kind: Some("summary_text".into()),
+            }],
+            encrypted_content: "opaque-sig-blob".into(),
+        },
+        OutputItem::Message {
+            id: Some("msg_x".into()),
+            status: Some("completed".into()),
+            role: "assistant".into(),
+            content: vec![OutputContentPart::OutputText {
+                text: "answer".into(),
+                annotations: vec![],
+            }],
+        },
+    ];
+    resp.usage = Some(ResponsesUsage {
+        input_tokens: 100,
+        output_tokens: 195,
+        total_tokens: 295,
+        input_tokens_details: None,
+        output_tokens_details: Some(OutputTokensDetails {
+            reasoning_tokens: 172,
+        }),
+    });
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), true);
+    // Anthropic returns no `thinking` block for a request that disabled
+    // thinking, so the proxy must not hand one back either.
+    assert_eq!(out.content.len(), 1);
+    match &out.content[0] {
+        ResponseContentBlock::Text { text } => assert_eq!(text, "answer"),
+        _ => panic!("expected only the text block"),
+    }
+    // The upstream's own figures are reported as they are: what it really
+    // generated is what the client is told it cost.
+    assert_eq!(out.usage.output_tokens, 195);
+    assert_eq!(out.usage.thinking_tokens, 172);
+    let wire = serde_json::to_value(&out.usage).unwrap();
+    assert_eq!(wire["output_tokens_details"]["thinking_tokens"], 172);
+}
+
+#[test]
 fn incomplete_response_max_tokens_maps_to_max_tokens() {
     let mut resp = fixture_response();
     resp.status = "incomplete".into();
     resp.incomplete_details = Some(IncompleteDetails {
         reason: "max_output_tokens".into(),
     });
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     assert_eq!(out.stop_reason, Some(StopReason::MaxTokens));
 }
 
@@ -223,7 +271,7 @@ fn incomplete_response_content_filter_maps_to_refusal() {
     resp.incomplete_details = Some(IncompleteDetails {
         reason: "content_filter".into(),
     });
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     assert_eq!(out.stop_reason, Some(StopReason::Refusal));
 }
 
@@ -240,7 +288,7 @@ fn failed_response_surfaces_error_message_in_text_block() {
         param: None,
     });
     resp.output = vec![];
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     assert_eq!(out.stop_reason, Some(StopReason::EndTurn));
     assert_eq!(out.content.len(), 1);
     match &out.content[0] {
@@ -267,7 +315,7 @@ fn usage_thinking_tokens_surfaces() {
             reasoning_tokens: 14,
         }),
     });
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     assert_eq!(out.usage.thinking_tokens, 14);
 }
 
@@ -284,7 +332,7 @@ fn cache_usage_fields_map_from_input_details() {
         }),
         output_tokens_details: None,
     });
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     // 100 gross - 20 cached - 7 written: Anthropic's input_tokens excludes both.
     assert_eq!(out.usage.input_tokens, 73);
     assert_eq!(out.usage.output_tokens, 50);
@@ -296,7 +344,7 @@ fn cache_usage_fields_map_from_input_details() {
 fn missing_usage_zeros_tokens() {
     let mut resp = fixture_response();
     resp.usage = None;
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     assert_eq!(out.usage.input_tokens, 0);
     assert_eq!(out.usage.output_tokens, 0);
 }
@@ -304,7 +352,7 @@ fn missing_usage_zeros_tokens() {
 #[test]
 fn id_without_msg_prefix_gets_one() {
     let resp = fixture_response();
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     assert!(out.id.starts_with("msg_"));
 }
 
@@ -312,7 +360,7 @@ fn id_without_msg_prefix_gets_one() {
 fn id_already_prefixed_is_not_double_prefixed() {
     let mut resp = fixture_response();
     resp.id = "msg_already".into();
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     assert_eq!(out.id, "msg_already");
 }
 
@@ -327,7 +375,7 @@ fn output_refusal_becomes_text_with_prefix() {
             refusal: "I won't do that".into(),
         }],
     }];
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     assert_eq!(out.content.len(), 1);
     match &out.content[0] {
         ResponseContentBlock::Text { text } => {
@@ -351,7 +399,7 @@ fn a_refusal_part_reports_the_refusal_stop_reason() {
             refusal: "I won't do that".into(),
         }],
     }];
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     assert_eq!(out.stop_reason, Some(StopReason::Refusal));
 }
 
@@ -377,7 +425,7 @@ fn a_refusal_beats_a_tool_call() {
             }],
         },
     ];
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     assert_eq!(out.stop_reason, Some(StopReason::Refusal));
 }
 
@@ -393,7 +441,7 @@ fn an_empty_refusal_part_is_still_a_refusal() {
             refusal: String::new(),
         }],
     }];
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     assert_eq!(out.stop_reason, Some(StopReason::Refusal));
 }
 
@@ -411,7 +459,7 @@ fn failed_status_with_existing_output_keeps_output() {
         code: None,
         param: None,
     });
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     assert_eq!(out.stop_reason, Some(StopReason::EndTurn));
     assert_eq!(out.content.len(), 1);
     assert!(matches!(out.content[0], ResponseContentBlock::Text { .. }));
@@ -488,7 +536,7 @@ fn a_call_to_a_client_web_search_function_is_a_plain_tool_use() {
             name: name.into(),
             arguments: "{}".into(),
         }];
-        let out = responses_to_anthropic(&resp, &registry);
+        let out = responses_to_anthropic(&resp, &registry, false);
         assert_eq!(out.content.len(), 1, "no synthetic search blocks: {name}");
         assert!(matches!(
             out.content[0],
@@ -497,7 +545,7 @@ fn a_call_to_a_client_web_search_function_is_a_plain_tool_use() {
         assert!(out.usage.server_tool_use.is_none(), "no search: {name}");
 
         // With no such tool declared, the same call is still read as a search.
-        let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+        let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
         assert!(matches!(
             out.content[0],
             ResponseContentBlock::ServerToolUse { .. }
@@ -531,7 +579,7 @@ fn web_search_call_output_item_injects_blocks_and_usage() {
             }],
         },
     ];
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
 
     // server_tool_use + web_search_tool_result + text = 3 blocks.
     assert_eq!(out.content.len(), 3, "expected 3 content blocks");
@@ -589,7 +637,7 @@ fn multiple_web_searches_get_unique_ids_and_accurate_usage() {
         },
     ];
 
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     assert_eq!(out.content.len(), 4);
     let ids: Vec<&str> = out
         .content
@@ -651,7 +699,7 @@ fn web_search_function_call_injects_blocks_and_keeps_tool_use() {
             }],
         },
     ];
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
 
     // server_tool_use + web_search_tool_result (injected) +
     // tool_use (the WebSearch function call) + text = 4 blocks.
@@ -692,7 +740,7 @@ fn web_search_function_call_lowercase_name_is_detected() {
         name: "web_search".into(),
         arguments: "{}".into(),
     }];
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     // server_tool_use + web_search_tool_result + tool_use = 3 blocks.
     assert_eq!(out.content.len(), 3);
     assert!(matches!(
@@ -949,7 +997,7 @@ fn a_truncated_call_from_a_completed_reply_still_reports_max_tokens() {
         name: "write_file".into(),
         arguments: r#"{"path":"/tmp/x","content":"half a sen"#.into(),
     }];
-    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let out = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     match &out.content[0] {
         ResponseContentBlock::ToolUse { input, .. } => {
             assert_eq!(input, &serde_json::json!({"path": "/tmp/x"}));

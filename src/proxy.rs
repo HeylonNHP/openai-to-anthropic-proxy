@@ -956,7 +956,11 @@ pub(crate) struct Attempt {
     attempt: u8,
     // Policy inputs, resolved once from the client's explicit signals.
     requested_effort: Option<String>,
-    thinking_disabled: bool,
+    /// The client asked for no thinking (`thinking: {type: "disabled"}`).
+    /// It decides the upstream request, and it decides the response too:
+    /// Anthropic returns no `thinking` block for such a request, so none
+    /// may reach the client.
+    pub(crate) thinking_disabled: bool,
     /// Input-item count of the original translation. Used by the
     /// `default_model` fallback to carry over items the advisor session (or
     /// a corrective retry) appended to `outbound.input` since then.
@@ -1635,6 +1639,7 @@ fn build_translator(
             msg_id,
             model,
             registry: attempt.registry,
+            thinking_disabled: attempt.thinking_disabled,
             start: attempt.start,
             sink: attempt.state.output.clone(),
             session_stats: attempt.state.stats.clone(),
@@ -1737,7 +1742,11 @@ fn whole_message(
     attempt: &Attempt,
     upstream_resp_body: &responses::ResponsesResponse,
 ) -> crate::anthropic::Message {
-    let mut anth = translate::responses_to_anthropic(upstream_resp_body, &attempt.registry);
+    let mut anth = translate::responses_to_anthropic(
+        upstream_resp_body,
+        &attempt.registry,
+        attempt.thinking_disabled,
+    );
     // Echo the model the client asked for (see `StreamTranslator`).
     anth.model.clone_from(&attempt.req.model);
     if attempt.req.max_tokens == 0 {
@@ -1957,6 +1966,8 @@ struct TranslatorStreamConfig {
     msg_id: String,
     model: String,
     registry: crate::repair::ToolSchemaRegistry,
+    /// The client asked for no thinking: no `thinking` block may reach it.
+    thinking_disabled: bool,
     start: Instant,
     sink: crate::tui::OutputSink,
     session_stats: Arc<crate::tui::SessionStatsStore>,
@@ -1972,7 +1983,12 @@ where
     S: Stream<Item = Result<SseEvent, EventStreamError<reqwest::Error>>> + Unpin,
 {
     fn new(inner: S, config: TranslatorStreamConfig) -> Self {
-        let mut translator = StreamTranslator::new(config.msg_id, config.model, config.registry);
+        let mut translator = StreamTranslator::new(
+            config.msg_id,
+            config.model,
+            config.registry,
+            config.thinking_disabled,
+        );
         if config.placeholder_sent {
             translator.mark_message_start_sent();
         }

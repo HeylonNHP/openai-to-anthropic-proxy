@@ -110,6 +110,10 @@ pub struct StreamTranslator {
     /// `output_index`es of the hidden calls seen so far, so their argument
     /// events are dropped without the "dangling delta" warning.
     hidden_outputs: BTreeSet<u32>,
+    /// The client asked for no thinking. Anthropic returns no `thinking`
+    /// block for such a request, so none is opened here either: the
+    /// upstream's reasoning is dropped on the way to the client.
+    thinking_disabled: bool,
 }
 
 /// Summary stats extracted from a `StreamTranslator` after the stream ends.
@@ -169,8 +173,15 @@ impl StreamTranslator {
     /// `message_start.message.id`; `model` is the model name;
     /// `registry` carries the original tool schemas captured at
     /// request-translation time (empty when none were declared).
+    /// `thinking_disabled` says the client asked for no thinking, so no
+    /// `thinking` block may reach it.
     #[must_use]
-    pub fn new(msg_id: String, model: String, registry: crate::repair::ToolSchemaRegistry) -> Self {
+    pub fn new(
+        msg_id: String,
+        model: String,
+        registry: crate::repair::ToolSchemaRegistry,
+        thinking_disabled: bool,
+    ) -> Self {
         Self {
             msg_id,
             model,
@@ -197,6 +208,7 @@ impl StreamTranslator {
             completed: false,
             hidden_tools: Vec::new(),
             hidden_outputs: BTreeSet::new(),
+            thinking_disabled,
         }
     }
 
@@ -220,8 +232,9 @@ impl StreamTranslator {
         registry: crate::repair::ToolSchemaRegistry,
         first_index: u32,
         hidden_tools: Vec<String>,
+        thinking_disabled: bool,
     ) -> Self {
-        let mut translator = Self::new(msg_id, model, registry);
+        let mut translator = Self::new(msg_id, model, registry, thinking_disabled);
         translator.started = true;
         translator.next_index = first_index;
         translator.hidden_tools = hidden_tools;
@@ -767,21 +780,28 @@ impl StreamTranslator {
                 }
                 self.close_open_tool_blocks(events, false);
                 self.close_open_thinking_blocks(events);
-                let index = self.allocate_index();
-                events.push(StreamEvent::ContentBlockStart {
-                    index,
-                    content_block: ContentBlockKind::Thinking {
-                        thinking: String::new(),
-                        signature: String::new(),
-                    },
-                });
-                self.thinking_blocks.insert(
-                    output_index,
-                    ThinkingBlockState {
+                // The client asked for no thinking, so it gets no thinking
+                // block: Anthropic returns none for such a request. Its
+                // index is not taken either, so the blocks the client does
+                // see are numbered without a gap. The blocks above are
+                // still closed: the reasoning item ends them either way.
+                if !self.thinking_disabled {
+                    let index = self.allocate_index();
+                    events.push(StreamEvent::ContentBlockStart {
                         index,
-                        signature: String::new(),
-                    },
-                );
+                        content_block: ContentBlockKind::Thinking {
+                            thinking: String::new(),
+                            signature: String::new(),
+                        },
+                    });
+                    self.thinking_blocks.insert(
+                        output_index,
+                        ThinkingBlockState {
+                            index,
+                            signature: String::new(),
+                        },
+                    );
+                }
             }
             OutputItem::Unknown => {
                 // Round-trip only.
@@ -965,6 +985,12 @@ impl StreamTranslator {
 
     fn emit_thinking_delta(&self, events: &mut Vec<StreamEvent>, output_index: u32, text: &str) {
         if text.is_empty() {
+            return;
+        }
+        if self.thinking_disabled {
+            // The reasoning is dropped on the way to the client, so the
+            // delta has no block to go to. That is deliberate, not a
+            // dangling one.
             return;
         }
         let Some(state) = self.thinking_blocks.get(&output_index) else {

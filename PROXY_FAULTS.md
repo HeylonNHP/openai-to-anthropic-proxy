@@ -4,7 +4,7 @@ Findings from auditing the production proxy logs of **2026-12-02** and
 **2026-12-04** against the code at `dev` / `035402c`. Eight defects are listed
 below, each with the log evidence that found it and a suggested fix.
 
-**None of these are fixed yet.** This is the worklist; the order in
+**#1 and #2 are fixed**; the other six are the worklist. The order in
 [Status](#status) is the order they should be picked up in. Nothing here is a
 redesign — six of the eight are a few lines each.
 
@@ -49,7 +49,7 @@ matters for #3 and #4 below.
 | # | Fault | Severity | Status |
 |---|---|---|---|
 | 1 | The server-tool path loses the request id | High (observability) | **Fixed** |
-| 2 | A `thinking` block is returned even when the client disabled thinking | High (protocol) | Open |
+| 2 | A `thinking` block is returned even when the client disabled thinking | High (protocol) | **Fixed** |
 | 3 | The client's `max_tokens` is never enforced on the response side | High (protocol) | Open |
 | 4 | The null-sentinel design for optional tool params is never used | Low (dead mechanism) | Open |
 | 5 | A mid-stream upstream failure leaves no server-side record | Medium (observability) | Open |
@@ -193,28 +193,94 @@ held across an `await`, so the body stream stays `Send`.
 
 ## #2. A `thinking` block is returned even when the client disabled thinking
 
+**Status: fixed.** The counts below are what the audited logs showed, before
+the fix.
+
 **Severity: high (protocol).** 128 of 229 replies on requests that explicitly
 sent `thinking: {type: "disabled"}` carried a reasoning block.
 
 **Plain English.** Anthropic returns no `thinking` block when thinking is
-disabled. The proxy returns one anyway, because it maps every upstream
+disabled. The proxy returned one anyway, because it mapped every upstream
 `Reasoning` item to a `Thinking` block without ever consulting what the
 client asked for.
 
 **Where.**
 
 - `src/translate.rs` — `build_content_blocks()`, the `OutputItem::Reasoning`
-  arm: it pushes `ResponseContentBlock::Thinking` unconditionally.
+  arm: it pushed `ResponseContentBlock::Thinking` unconditionally.
 - `src/stream.rs` — `handle_output_item_added()`, the `OutputItem::Reasoning`
   arm: same, on the streaming path.
 - `src/translate.rs` — `responses_to_anthropic(resp, registry)`: the buffered
-  path is not even *passed* the request, so it could not check.
-- `src/proxy.rs` — `thinking_disabled` is computed at handler entry but is
-  used only on the **request** side (to pick the reasoning effort). It never
-  reaches the response side.
+  path was not even *passed* the request, so it could not check.
+- `src/proxy.rs` — `thinking_disabled` was computed at handler entry but used
+  only on the **request** side (to pick the reasoning effort). It never reached
+  the response side.
+
+**Fix.** The client's signal now travels to both places that build a
+`thinking` block, and both drop it when the client asked for none.
+
+- The buffered path: `responses_to_anthropic()` takes `thinking_disabled` and
+  passes it to `build_content_blocks()`, whose `Reasoning` arm skips the block:
+
+  ```rust
+  OutputItem::Reasoning {
+      summary,
+      encrypted_content,
+      ..
+  } => {
+      // The client asked for no thinking, so it gets no thinking
+      // block: Anthropic returns none for such a request, and a
+      // block the client did not ask for is a protocol fault. The
+      // upstream's reasoning is untouched — the server-tool loop
+      // replays it upstream, which is a different matter.
+      if thinking_disabled {
+          continue;
+      }
+      …
+  }
+  ```
+
+- The streaming path: `StreamTranslator` carries the same flag. The
+  `Reasoning` arm still closes the open text and tool blocks — the reasoning
+  item ends them either way — but it opens no `thinking` block and takes no
+  index for it, so the blocks the client does see stay numbered without a gap.
+  `emit_thinking_delta()` returns early as well, because a delta with no block
+  to go to is a deliberate drop, not a dangling one.
+
+**What was left alone.**
+
+- **The upstream request.** The request side is unchanged: the operator still
+  controls what the upstream is asked for through the `reasoning.thinking_disabled`
+  mapping in `proxy.json`. This fix is only about the way back to the client.
+- **The upstream's own reasoning.** The proxy does not strip the reasoning item
+  from the upstream response. The server-tool loop replays that item upstream
+  (`push_round()` → `replay_round()`), and an upstream that requires a
+  function call's reasoning item back would reject the request without it.
+  Only the Anthropic-shaped block on the way to the client is dropped.
+- **The usage figures.** They stay the upstream's own: `output_tokens` is what
+  the upstream really generated, and `output_tokens_details.thinking_tokens`
+  says how much of it was reasoning. The client is told what it cost, even
+  though the reasoning is gone from the response. Clamping `output_tokens` to
+  the client's `max_tokens` is #3, which is a separate fix.
+
+**The tests.** Three unit tests pin the fix down, two in
+`src/stream/tests.rs` and one in `src/translate/response_tests.rs`:
+
+- `a_client_that_disabled_thinking_gets_no_thinking_block` (buffered) — the
+  reply carries the text block and nothing else, while the usage still reports
+  `output_tokens: 195` and `thinking_tokens: 172`.
+- `a_client_that_disabled_thinking_gets_no_thinking_block` (streaming) — the
+  reasoning item opens no block, its summary produces no delta, its signature
+  is dropped, and the text block that follows takes index 0.
+- `a_dropped_reasoning_delta_is_not_reported_as_dangling` — the dropped
+  reasoning is not logged as a dangling delta.
+
+Each fails when its own half of the fix is taken out again: the buffered one
+on the `continue`, the streaming one on the missing block, the third on the
+missing early return.
 
 **Evidence.** 128 of the 229 replies in the floored set carried a `reasoning`
-item in the upstream body, which the proxy turns into a `Thinking` block. The
+item in the upstream body, which the proxy turned into a `Thinking` block. The
 client had sent `thinking: disabled` on every one of them.
 
 ```
@@ -225,11 +291,11 @@ req{id=436}: upstream output carries a reasoning item of 908 chars
   usage: input_tokens 77075, output_tokens 195
 ```
 
-**Why it matters.** A client that turned thinking off is handed it anyway.
+**Why it matters.** A client that turned thinking off was handed it anyway.
 Worse, this is the mechanism behind #3: the inflated token count *is* the
-reasoning the client did not want. It also means the reasoning text is
+reasoning the client did not want. It also means the reasoning text was
 replayed into later turns as a `thinking` block, so a client that never asked
-for reasoning accumulates reasoning in its own context.
+for reasoning accumulated reasoning in its own context.
 
 ---
 
@@ -804,12 +870,16 @@ list is the plan.
 3. **#8** — one line to stop echoing `instructions` into the log, plus a
    `RUST_LOG` line for the operator. Removes 92% of the raw-body dump and
    the identity leak with it.
-4. **#2** and **#3** — together; the second is what the first feeds into.
-   Both change what the client sees, so they want a test each.
-5. **#6**, **#7** — diagnostics and log wording.
-6. **#4** — a doc-and-mechanism tidy-up, not a behaviour change. The
+4. ~~**#2** — one flag on the response side, drops the `thinking` block the
+   client asked not to have.~~ **Done.**
+5. **#3** — the response side of `max_tokens`, which #2 fed into: clamp
+   `usage.output_tokens` to the client's cap and report
+   `stop_reason: max_tokens` in that case. It changes what the client sees,
+   so it wants a test of its own.
+6. **#6**, **#7** — diagnostics and log wording.
+7. **#4** — a doc-and-mechanism tidy-up, not a behaviour change. The
    behaviour is already correct; the code claims a fallback that the model
    never uses, and quietly depends on the upstream tolerating an omitted
    required key.
-7. The citation-extraction log level, as cleanup. (The SSE dump span is
+8. The citation-extraction log level, as cleanup. (The SSE dump span is
    done, together with #1.)

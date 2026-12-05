@@ -77,6 +77,7 @@ fn context() -> RunContext<'static> {
         msg_id: "msg_1".to_owned(),
         model: "m".to_owned(),
         registry: ToolSchemaRegistry::default(),
+        thinking_disabled: false,
         hidden: HIDDEN,
     }
 }

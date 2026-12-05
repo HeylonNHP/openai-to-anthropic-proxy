@@ -251,6 +251,7 @@ where
             msg_id: "msg_test".to_owned(),
             model: "test-model".to_owned(),
             registry: crate::repair::ToolSchemaRegistry::new(),
+            thinking_disabled: false,
             start: Instant::now(),
             sink,
             session_stats: Arc::new(crate::tui::SessionStatsStore::new()),

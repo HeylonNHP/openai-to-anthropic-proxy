@@ -1126,7 +1126,7 @@ fn reasoning_round_trips_through_the_anthropic_thinking_block() {
         incomplete_details: None,
         error: None,
     };
-    let msg = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new());
+    let msg = responses_to_anthropic(&resp, &crate::repair::ToolSchemaRegistry::new(), false);
     let thinking_block = msg
         .content
         .iter()

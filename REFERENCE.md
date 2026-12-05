@@ -384,6 +384,7 @@ See also [`README.md`](./README.md#features) for the shorter visitor-facing list
 ### Extended thinking
 - `redacted_thinking` blobs are dropped (cannot be re-encoded for a non-Anthropic upstream)
 - `thinking.budget_tokens` is parsed but not enforced or forwarded
+- `thinking: {type: "disabled"}` is honoured on the response side: the proxy returns no `thinking` block for such a request, even when the upstream sends one. The upstream request itself is unchanged — see [`proxy.json-guide.md`](./proxy.json-guide.md#reasoning)
 
 ### Server-side / built-in tools
 - Server-side tools beyond OpenAI's `web_search` and the proxy's own `web_search`, `web_fetch` and `advisor` (no `code_execution`, `tool_search`, etc.)

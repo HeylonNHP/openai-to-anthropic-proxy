@@ -2765,7 +2765,9 @@ use crate::responses::{OutputContentPart, OutputItem};
 ///   - `FunctionCall { call_id, name, arguments }` →
 ///     `ResponseContentBlock::ToolUse { id: call_id, name, input: parsed_args_or_raw_fallback }`.
 ///   - `Reasoning { encrypted_content, summary }` → a single
-///     `ResponseContentBlock::Thinking { thinking: summary_text, signature: encrypted_content }`.
+///     `ResponseContentBlock::Thinking { thinking: summary_text, signature: encrypted_content }`,
+///     unless the client disabled thinking, in which case no `thinking`
+///     block is produced at all.
 /// - `stop_reason` mapping:
 ///   - `status == "completed"` → `EndTurn` (or `ToolUse` if the response
 ///     contains a tool call).
@@ -2785,13 +2787,20 @@ use crate::responses::{OutputContentPart, OutputItem};
 ///   `cached_tokens` → `cache_read_input_tokens`, `cache_write_tokens` →
 ///   `cache_creation_input_tokens`, `output_tokens` → `output_tokens`,
 ///   `output_tokens_details.reasoning_tokens` → `thinking_tokens`.
+///
+/// `thinking_disabled` says the client asked for no thinking. Anthropic
+/// returns no `thinking` block for such a request, so the proxy must not
+/// hand one back either: the upstream's reasoning is dropped on the way to
+/// the client. The usage figures are the upstream's own — what it really
+/// generated is what the client is told it cost.
 #[must_use]
 pub fn responses_to_anthropic(
     resp: &ResponsesResponse,
     registry: &crate::repair::ToolSchemaRegistry,
+    thinking_disabled: bool,
 ) -> Message {
     let (mut content, web_search_count, truncated_tool_call) =
-        build_content_blocks(&resp.output, registry);
+        build_content_blocks(&resp.output, registry, thinking_disabled);
 
     // Defensive fallback: the proxy normally never gets here with a failed
     // reply (see the doc comment above). If it does, and we have no output
@@ -3078,6 +3087,7 @@ fn extract_web_search_citations(
 fn build_content_blocks(
     items: &[OutputItem],
     registry: &crate::repair::ToolSchemaRegistry,
+    thinking_disabled: bool,
 ) -> (Vec<ResponseContentBlock>, u32, bool) {
     let (citations, web_search_count) = extract_web_search_citations(items, registry);
 
@@ -3210,6 +3220,14 @@ fn build_content_blocks(
                 encrypted_content,
                 ..
             } => {
+                // The client asked for no thinking, so it gets no thinking
+                // block: Anthropic returns none for such a request, and a
+                // block the client did not ask for is a protocol fault. The
+                // upstream's reasoning is untouched — the server-tool loop
+                // replays it upstream, which is a different matter.
+                if thinking_disabled {
+                    continue;
+                }
                 let thinking = summary
                     .iter()
                     .map(|s| s.text.as_str())

@@ -416,7 +416,11 @@ pub(crate) async fn drive(
         // A buffered run (an upstream that ignored `stream`, or a client that
         // is not streaming) starts the response from its own skeleton.
         out.start(|| {
-            let mut skeleton = crate::translate::responses_to_anthropic(&resp, &attempt.registry);
+            let mut skeleton = crate::translate::responses_to_anthropic(
+                &resp,
+                &attempt.registry,
+                attempt.thinking_disabled,
+            );
             skeleton.model.clone_from(&attempt.req.model);
             skeleton.content.clear();
             skeleton
@@ -453,7 +457,12 @@ pub(crate) async fn drive(
 
         // Everything the executor said in this sampling is an INTERMEDIATE
         // block: keep all of it except the internal tool calls.
-        prefix_blocks.extend(intermediate_blocks(&resp, &attempt.registry, &names));
+        prefix_blocks.extend(intermediate_blocks(
+            &resp,
+            &attempt.registry,
+            &names,
+            attempt.thinking_disabled,
+        ));
         if live_run {
             // Already sent as it was generated.
             out.mark_sent(prefix_blocks.len());
@@ -663,6 +672,7 @@ async fn run_streamed(
             msg_id,
             model: attempt.req.model.clone(),
             registry: attempt.registry.clone(),
+            thinking_disabled: attempt.thinking_disabled,
             hidden: names,
         },
     )
@@ -755,8 +765,10 @@ pub(crate) fn intermediate_blocks(
     resp: &ResponsesResponse,
     registry: &ToolSchemaRegistry,
     names: &[&'static str],
+    thinking_disabled: bool,
 ) -> Vec<ResponseContentBlock> {
-    let mut blocks = crate::translate::responses_to_anthropic(resp, registry).content;
+    let mut blocks =
+        crate::translate::responses_to_anthropic(resp, registry, thinking_disabled).content;
     blocks.retain(|block| {
         !matches!(block, ResponseContentBlock::ToolUse { name, .. } if names.iter().any(|n| n == name))
     });
